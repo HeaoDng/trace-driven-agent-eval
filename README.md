@@ -46,6 +46,12 @@ flowchart LR
 
 归因类别包括 `prompt`、`skill`、`action`、`tool_routing`、`context`、`environment`、`infra_noise` 和 `unknown`。Trace 中可见的 memory 与 experience 变化统一归入 `context`，编译成版本化 Skill 的经验归入 `skill`。
 
+## 目标参考
+
+项目的目标参考来自几类相邻工作。Caliper 关注 Skill 的消融效果，NVIDIA SkillEvaluator 关注 Skill 质量与安全，AutoFA 关注 Trace 失败诊断，Shepherd 关注可逆执行轨迹，Tracely 关注线上失败转回归 CI，HarnessMinusMinus 与 SkillOpt 关注 Harness 或 Skill 的自动优化。它们分别覆盖了本项目所需的一部分能力。
+
+本项目的重点组合成六个目标。四个主目标是定位新旧 Trace 的首次分叉、按改动清单进行观测归因、用多轮 `Pass^k` 做回归门禁、把稳定修复的 challenge 追加进 regression 集。两个支撑目标是评测器校准与离线重判，以及实验可视化与证据追溯。完整对照见 [目标参考与项目差异](docs/reference-goals.md)。
+
 ## 环境要求
 
 - Python 3.11 或更高版本。
@@ -131,6 +137,7 @@ trace-attribution serve --data-dir out/live --port 8765
 
 ## 文档
 
+- [目标参考与项目差异](docs/reference-goals.md) 说明参考项目、四个主目标与两个支撑目标。
 - [使用指南](docs/usage.md) 覆盖 CLI、真实运行、续跑、重判、Langfuse 与退出码。
 - [架构与数据约定](docs/architecture.md) 说明模块、事件结构、归因、门禁及晋升条件。
 - [实验记录](docs/experiments.md) 解释任务设计、当前结果与一次评分器校准。
