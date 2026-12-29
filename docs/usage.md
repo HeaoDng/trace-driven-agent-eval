@@ -1,0 +1,176 @@
+# 使用指南
+
+本文命令均从仓库根目录执行，并假定已经完成 `python -m pip install -e .`。CLI 同时支持 `trace-attribution` 和 `python -m trace_attribution.cli`。
+
+## 离线样例与 Trace 比较
+
+```bash
+trace-attribution demo
+trace-attribution demo --output-dir out/demo-evalset --json
+```
+
+`demo` 从 `examples/fixtures/` 加载合成案例，串联比较、归因、回归检查和一次样例晋升。默认使用临时目录保存评测集。
+
+```bash
+trace-attribution compare --baseline examples/fixtures/refund_baseline_trace.json --candidate examples/fixtures/refund_candidate_trace.json --manifest examples/fixtures/refund_change_manifest.json --baseline-runs examples/fixtures/refund_baseline_runs.jsonl --candidate-runs examples/fixtures/refund_candidate_runs.jsonl --json
+```
+
+`compare` 的两条 Trace 为必填项。`--manifest` 提供版本改动清单，`--baseline-runs` 与 `--candidate-runs` 提供多任务、多轮判分结果。`--context-window` 控制首次分叉附近保留的事件数量，默认值为 2。
+
+独立检查运行结果可以使用以下命令。
+
+```bash
+trace-attribution check-regression --baseline-runs examples/fixtures/refund_baseline_runs.jsonl --candidate-runs examples/fixtures/refund_candidate_runs.jsonl --fail-on-any-regression --json
+```
+
+通过 `--evalset-dir` 或 `--promoted-tasks` 指定已晋升回归任务后，这些任务的失败会阻断门禁。`--fail-on-any-regression` 将一般任务退化也作为阻断条件。
+
+## 导入 Langfuse 本地导出
+
+```bash
+trace-attribution import-langfuse --input examples/fixtures/langfuse_ui_trace_export.json --task-id refund-timeout-recovery --agent-version refund-ops@imported --output out/imported-trace.json --json
+```
+
+支持包含 Trace 与 observations 的 UI 导出，以及完整的单 Trace Observations API v2 页面。多页结果需要先合并，输入仍有未完成分页信息时会被拒绝。
+
+导入默认将 `passed` 保留为 `null`。已有外部判分结论时，可以显式传入 `--passed` 或 `--failed`。数据导入后得到单条标准化 Trace，Web 实验展示还需要实验元数据、改动清单及对应运行矩阵。
+
+## 真实模型实验
+
+### 准备运行环境
+
+安装 DeepSeek Harness，并确保其无头 CLI 可启动。已执行的实验使用 `0.2.2-rc.5`。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `OPENROUTER_API_KEY` | OpenRouter 模型调用凭证 |
+| `DSH_EXE` | 可选，Harness 可执行文件路径 |
+| `DSH_ENTRY` | 可选，Harness JavaScript 入口路径 |
+| `DSH_CMD` | 可选，覆盖 Harness 启动命令 |
+
+运行器为每次调用创建独立工作目录与 `DSH_HOME`，挂载仓库中的退款 MCP 服务。模型由服务商执行，工具操作作用于本地受控订单与账务状态。
+
+```powershell
+$env:OPENROUTER_API_KEY = "<your-openrouter-api-key>"
+$env:DSH_EXE = "<path-to-dsh-executable>"
+python -m trace_attribution.live_runner --output-dir out/live/my-refund-exp --tasks refund-timeout-recovery,partial-refund-cap,evidence-reconciliation-report --versions baseline,candidate --trials 2 --model nvidia/nemotron-3.5-super-vl:free --max-tokens 4096 --timeout-seconds 180
+```
+
+`--tasks` 接受逗号分隔的任务 ID，任务定义位于 [tasks.py](../examples/live_harness/tasks.py)。仅检查运行器配置可以执行以下命令。
+
+```bash
+python -m trace_attribution.live_runner --output-dir out/live/config-check --dry-run-config
+```
+
+### 参数默认值
+
+| 参数 | 默认值 |
+| --- | --- |
+| `--model` | `nvidia/nemotron-3.5-super-vl:free` |
+| `--versions` | `baseline,candidate` |
+| `--trials` | `3` |
+| `--max-tokens` | `4096` |
+| `--timeout-seconds` | `180` |
+
+当前 Harness 适配链路使用服务商默认采样设置，元数据保留 `temperature=null`、`seed=null` 和 `provider_default=true`。
+
+### 续跑与增加轮次
+
+```bash
+python -m trace_attribution.live_runner --output-dir out/live/my-refund-exp --trials 3 --resume
+```
+
+续跑会继承省略的原实验参数，并校验版本、任务与运行配置。已记录的成功、失败和基础设施错误槽位全部保留，仅补齐缺失或新增轮次。已完整的实验执行续跑时可以零模型调用结束。
+
+### 输出目录
+
+```text
+out/live/my-refund-exp/
+  experiment.meta.json      实验配置、任务、来源和进度
+  manifest.json             baseline 与 candidate 改动清单
+  raw/<trace-id>.jsonl       脱敏后的会话事件
+  runs/<trace-id>.json       标准化 Trace 与判分
+  evidence/<trace-id>.json   独立最终状态与工具审计证据
+  grading-revisions.jsonl   执行写入式重判后生成的修订日志
+  experiment.json           assemble --write 生成的汇总
+```
+
+原始会话记录在落盘前会剔除私有推理相关字段，并执行凭证和常见个人信息脱敏。独立证据包含最终业务状态、工具审计及来源摘要。
+
+## 汇总与门禁
+
+```bash
+trace-attribution assemble --experiment-dir out/live/my-refund-exp --write --strict --json
+```
+
+`assemble` 从实验元数据、Trace 与改动清单生成汇总。默认只读，`--write` 将汇总写入 `experiment.json`。`--strict` 在门禁失败时返回退出码 1。
+
+实验级门禁会检查配置中的任务、版本和轮次是否齐全。缺失、重复、越界运行、未知判分、未完成状态或基础设施错误均会阻断完整性检查。
+
+## 离线重判
+
+```bash
+python -m trace_attribution.regrade --experiment-dir out/live/my-refund-exp --json
+python -m trace_attribution.regrade --experiment-dir out/live/my-refund-exp --write --json
+```
+
+重判通过保存的证据调用当前确定性判分器，模型调用与网络访问均为零。默认输出 dry-run 差异，`--write` 更新当前判分并追加 `metadata.grading_history` 与修订日志。
+
+优先使用独立 `evidence/` 文件。早期缺少独立证据的记录，会依据初始快照和工具事件重建，来源标记为 `reconstructed_from_trace_events`。基础设施错误继续保留失败状态。
+
+重判与运行器使用共享实验锁。写入过程采用临时文件、逐文件原子替换与可恢复失败回滚，多文件断电一致性仍需要额外存储机制支持。
+
+## Challenge 样本晋升
+
+```bash
+trace-attribution promote --baseline examples/fixtures/refund_baseline_trace.json --candidate examples/fixtures/refund_candidate_trace.json --manifest examples/fixtures/refund_change_manifest.json --baseline-runs examples/fixtures/refund_baseline_runs.jsonl --candidate-runs examples/fixtures/refund_candidate_runs.jsonl --challenge-case examples/fixtures/refund_challenge_case.json --evalset-dir out/evalset --json
+```
+
+真实实验可以在汇总时执行晋升检查。
+
+```bash
+trace-attribution assemble --experiment-dir out/live/my-refund-exp --promote --evalset-dir out/evalset --strict --json
+```
+
+晋升要求 baseline 存在失败、candidate 所有轮次通过、规则归因满足类别及阈值约束，并通过回归门禁。实验级晋升还要求完整运行矩阵。`--threshold` 默认值为 `0.7`。追加记录保留版本、证据、脱敏输入和摘要信息，历史版本可通过哈希链校验。
+
+## 本地 Web
+
+```bash
+trace-attribution serve --data-dir out/live --host 127.0.0.1 --port 8765
+```
+
+打开 [本地页面](http://127.0.0.1:8765/)。服务仅允许 loopback 地址，提供只读浏览与文件下载。页面会读取指定目录下包含 `experiment.meta.json` 的实验子目录，空目录会显示空列表。
+
+可通过 URL hash 定位到一次运行。
+
+```text
+http://127.0.0.1:8765/#exp=my-refund-exp&task=refund-timeout-recovery&trial=0
+```
+
+界面展示配对 Trace、首次分叉、规则归因、逐项断言、最终状态、评分历史与可用的 Langfuse 链接。
+
+## Langfuse 上传与回读
+
+```powershell
+$env:LANGFUSE_BASE_URL = "https://us.cloud.langfuse.com"
+$env:LANGFUSE_PUBLIC_KEY = "<your-langfuse-public-key>"
+$env:LANGFUSE_SECRET_KEY = "<your-langfuse-secret-key>"
+trace-attribution upload-langfuse --experiment-dir out/live/my-refund-exp --verify --export-dir out/langfuse-roundtrip --json
+```
+
+同步流程从本地已落盘 Trace 生成 OTLP/HTTP JSON observations，并单独提交带判分器版本信息的 scores。`--verify` 回读核对远端结果，`--export-dir` 保存回读文件。
+
+重复同步会先查询远端，匹配的 observation 和 score 可直接复用。提交结果不确定时进入只读核对流程，后续处理依据回读结果决定。该逻辑的全局 exactly-once 语义仍受远端接口与持久化边界约束。
+
+## 常用退出码
+
+| 操作 | 退出码 |
+| --- | --- |
+| `compare` 完成比较 | `0` |
+| `check-regression` 门禁通过 / 失败 | `0` / `1` |
+| `assemble --strict` 门禁通过 / 失败 | `0` / `1` |
+| `promote` 晋升被阻断或评测集完整性检查失败 | `2` |
+| CLI 参数解析失败 | `2` |
+
+各子命令完整参数可通过 `--help` 查看。真实实验中出现业务失败时，应结合已保存的断言和门禁判断结果。

@@ -1,0 +1,23 @@
+{
+  "baseline_version": "v1.0.0",
+  "candidate_version": "v1.1.0",
+  "items": [
+    {
+      "category": "action",
+      "target": "refund_payment",
+      "summary": "Check ledger status via check_ledger_status before calling refund_payment and require idempotency_key to prevent duplicate refunds.",
+      "before": {
+        "check_ledger_status": false,
+        "idempotency_key_required": false
+      },
+      "after": {
+        "check_ledger_status": true,
+        "idempotency_key_required": true
+      }
+    }
+  ],
+  "metadata": {
+    "ticket": "PAY-1001",
+    "scenario": "duplicate-refund-fix"
+  }
+}

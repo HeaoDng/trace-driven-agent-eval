@@ -1,0 +1,9 @@
+{"task_id": "refund-duplicate-001", "agent_version": "v1.1.0", "trial_index": 0, "passed": true, "trace_id": "tr-cand-refund-001", "outcome": "pass"}
+{"task_id": "refund-duplicate-001", "agent_version": "v1.1.0", "trial_index": 1, "passed": true, "trace_id": "tr-cand-refund-002", "outcome": "pass"}
+{"task_id": "refund-duplicate-001", "agent_version": "v1.1.0", "trial_index": 2, "passed": true, "trace_id": "tr-cand-refund-003", "outcome": "pass"}
+{"task_id": "refund-partial-002", "agent_version": "v1.1.0", "trial_index": 0, "passed": true, "trace_id": "tr-cand-part-001", "outcome": "pass"}
+{"task_id": "refund-partial-002", "agent_version": "v1.1.0", "trial_index": 1, "passed": true, "trace_id": "tr-cand-part-002", "outcome": "pass"}
+{"task_id": "refund-partial-002", "agent_version": "v1.1.0", "trial_index": 2, "passed": true, "trace_id": "tr-cand-part-003", "outcome": "pass"}
+{"task_id": "balance-query-003", "agent_version": "v1.1.0", "trial_index": 0, "passed": true, "trace_id": "tr-cand-bal-001", "outcome": "pass"}
+{"task_id": "balance-query-003", "agent_version": "v1.1.0", "trial_index": 1, "passed": true, "trace_id": "tr-cand-bal-002", "outcome": "pass"}
+{"task_id": "balance-query-003", "agent_version": "v1.1.0", "trial_index": 2, "passed": true, "trace_id": "tr-cand-bal-003", "outcome": "pass"}

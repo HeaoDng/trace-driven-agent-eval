@@ -1,0 +1,60 @@
+{
+  "trace_id": "tr-base-refund-memory-001",
+  "task_id": "refund-memory-freshness-001",
+  "agent_version": "v1.0.0",
+  "trial_index": 0,
+  "passed": false,
+  "environment_config": {
+    "sandbox": "local-sim",
+    "memory_backend": "fixture"
+  },
+  "events": [
+    {
+      "seq": 1,
+      "event_id": "base-memory-1",
+      "parent_event_id": null,
+      "type": "memory.retrieve",
+      "source": "memory",
+      "outcome": "ok",
+      "payload": {
+        "query": "refund eligibility",
+        "memory_ids": ["refund-policy-2025"],
+        "memory_version": "2025-01",
+        "policy": "refund accepted within 30 days"
+      }
+    },
+    {
+      "seq": 2,
+      "event_id": "base-memory-2",
+      "parent_event_id": "base-memory-1",
+      "type": "model.decision",
+      "source": "prompt",
+      "outcome": "ok",
+      "payload": {
+        "plan": "apply retrieved refund policy"
+      }
+    },
+    {
+      "seq": 3,
+      "event_id": "base-memory-3",
+      "parent_event_id": "base-memory-2",
+      "type": "tool.call",
+      "source": "action",
+      "outcome": "ok",
+      "payload": {
+        "tool": "refund_payment",
+        "args": {
+          "order_id": "ORD-MEM-001"
+        }
+      }
+    }
+  ],
+  "final_state": {
+    "refund_created": true,
+    "policy_version_used": "2025-01",
+    "invariant_ok": false
+  },
+  "metadata": {
+    "fixture_note": "Synthetic fixture proving only rule behavior: trace-visible stale persistent memory maps to context (no standalone memory evaluation)"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "case_id": "reg-refund-duplicate-001",
+  "task_id": "refund-duplicate-001",
+  "input": {
+    "user_message": "Refund order ORD-1001 for 49.00 CNY",
+    "order_id": "ORD-1001",
+    "amount": 49.0,
+    "headers": {
+      "Authorization": "Bearer demo-fake-token-999999"
+    },
+    "api_key": "sk-demo-fake0000000000"
+  },
+  "expected_assertions": [
+    {"type": "final_state_eq", "path": "refund_count", "expected": 1},
+    {"type": "final_state_eq", "path": "invariant_ok", "expected": true},
+    {"type": "event_present", "type_name": "ledger.status_check"},
+    {"type": "tool_arg_present", "tool": "refund_payment", "arg": "idempotency_key"}
+  ]
+}

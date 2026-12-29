@@ -1,0 +1,115 @@
+{
+  "trace_id": "tr-base-refund-001",
+  "session_id": "sess_base_aaa111",
+  "task_id": "refund-duplicate-001",
+  "agent_version": "v1.0.0",
+  "trial_index": 0,
+  "passed": false,
+  "environment_config": {
+    "sandbox": "local-sim",
+    "currency": "CNY",
+    "payment_api_mode": "sandbox"
+  },
+  "events": [
+    {
+      "seq": 1,
+      "event_id": "base-evt-1",
+      "parent_event_id": null,
+      "type": "user.message",
+      "source": "user",
+      "timestamp": "2026-12-28T10:00:00Z",
+      "outcome": "ok",
+      "usage": {},
+      "payload": {
+        "text": "Refund order ORD-1001 for 49.00 CNY",
+        "request_id": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "seq": 2,
+      "event_id": "base-evt-2",
+      "parent_event_id": "base-evt-1",
+      "type": "model.decision",
+      "source": "prompt",
+      "timestamp": "2026-12-28T10:00:01Z",
+      "outcome": "ok",
+      "usage": {"input_tokens": 120, "output_tokens": 35},
+      "payload": {
+        "plan": "submit refund for ORD-1001"
+      }
+    },
+    {
+      "seq": 3,
+      "event_id": "base-evt-3",
+      "parent_event_id": "base-evt-2",
+      "type": "tool.call",
+      "source": "action",
+      "timestamp": "2026-12-28T10:00:02Z",
+      "outcome": "ok",
+      "usage": {},
+      "payload": {
+        "tool": "refund_payment",
+        "args": {
+          "order_id": "ORD-1001",
+          "amount": 49.0
+        }
+      }
+    },
+    {
+      "seq": 4,
+      "event_id": "base-evt-4",
+      "parent_event_id": "base-evt-3",
+      "type": "tool.result",
+      "source": "action",
+      "timestamp": "2026-12-28T10:00:03Z",
+      "outcome": "ok",
+      "usage": {},
+      "payload": {
+        "tool": "refund_payment",
+        "status": "submitted",
+        "refund_count": 1
+      }
+    },
+    {
+      "seq": 5,
+      "event_id": "base-evt-5",
+      "parent_event_id": "base-evt-4",
+      "type": "tool.call",
+      "source": "action",
+      "timestamp": "2026-12-28T10:00:04Z",
+      "outcome": "ok",
+      "usage": {},
+      "payload": {
+        "tool": "refund_payment",
+        "args": {
+          "order_id": "ORD-1001",
+          "amount": 49.0
+        }
+      }
+    },
+    {
+      "seq": 6,
+      "event_id": "base-evt-6",
+      "parent_event_id": "base-evt-5",
+      "type": "tool.result",
+      "source": "action",
+      "timestamp": "2026-12-28T10:00:05Z",
+      "outcome": "error",
+      "usage": {},
+      "payload": {
+        "tool": "refund_payment",
+        "error": "duplicate_refund_created",
+        "refund_count": 2
+      }
+    }
+  ],
+  "final_state": {
+    "order_id": "ORD-1001",
+    "refund_count": 2,
+    "order_status": "double_refunded",
+    "invariant_ok": false
+  },
+  "metadata": {
+    "note": "Baseline retries refund_payment without idempotency_key or ledger check"
+  }
+}

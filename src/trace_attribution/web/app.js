@@ -1,0 +1,4498 @@
+/* trace-attribution live experiment notebook UI (vanilla JS, zero build deps, safe DOM rendering). */
+(function () {
+  "use strict";
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  const SECRET_KEY_RE =
+    /(?:^|[-_])(?:api[-_]?key|apikey|bearer|authorization|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|token|password|passwd|pwd|client[-_]?secret|secret[-_]?key|access[-_]?key|private[-_]?key|secret|credential|process[-_]?env)(?:$|[-_])|password|passwd|secret|api[-_]?key|bearer/i;
+  const PRIVATE_REASONING_KEYS = new Set([
+    "reasoning",
+    "reasoning_content",
+    "thinking",
+    "chain_of_thought",
+    "thought_signature",
+    "private_thought",
+    "internal_reasoning",
+    "hidden_reasoning",
+    "cot",
+  ]);
+  const NUMERIC_NON_SECRET_KEYS = new Set(["time_to_first_token"]);
+
+  const BEARER_RE = /((?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]{6,})/gi;
+  const KNOWN_KEY_RE =
+    /\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{12,}|xox[baprs]-[A-Za-z0-9-]{8,})\b/g;
+  const KV_SECRET_RE =
+    /((?:"?(?:api[-_]?key|bearer|authorization|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|password|passwd|client[-_]?secret|secret[-_]?key|private[-_]?key|secret|credential)"?)\s*[:=]\s*)("[^"]*"|'[^']*'|\[REDACTED\]|[^\s,}\]]+)/gi;
+
+  const EXP_STATUS_LABEL = {
+    running: "运行中",
+    completed: "已完成",
+    failed: "失败",
+    error: "格式错误",
+  };
+
+  const TASK_STATUS_LABEL = {
+    improved: "提升",
+    regressed: "回归",
+    stable: "持平",
+    flaky: "波动",
+  };
+
+  const SPLIT_LABEL = {
+    challenge: "challenge（挑战）",
+    regression: "regression（回归）",
+    holdout: "holdout（留出）",
+  };
+
+  const CATEGORY_LABEL = {
+    prompt: "prompt（提示词）",
+    skill: "skill（技能）",
+    action: "action（动作/工具调用）",
+    tool_routing: "tool_routing（工具路由）",
+    context: "context（上下文/记忆）",
+    environment: "environment（环境）",
+    infra_noise: "infra_noise（基础设施噪声）",
+    unknown: "unknown（未知）",
+  };
+
+  const DIFF_KIND_LABEL = {
+    equal: "一致",
+    changed: "变更",
+    added: "新增",
+    removed: "缺失",
+    base_only: "仅基线",
+    cand_only: "仅候选",
+    final_state: "仅终态",
+  };
+
+  const REASON_CODE_LABEL = {
+    PROMOTED: "已晋升为行为回归样本",
+    DUPLICATE_DIGEST_SKIPPED: "相同摘要已存在（跳过重复晋升）",
+    BASELINE_ALREADY_PASSES: "基线 pass^k 已通过",
+    CANDIDATE_NOT_PASS_POW_K: "候选 pass^k 未通过",
+    DISALLOWED_ATTRIBUTION_INFRA_NOISE: "归因为基础设施噪声，禁止晋升",
+    DISALLOWED_ATTRIBUTION_UNKNOWN: "归因为未知，禁止晋升",
+    CONFIDENCE_BELOW_THRESHOLD: "规则匹配置信度低于阈值",
+    REGRESSION_GATE_FAILED: "回归门禁未通过",
+    INCOMPLETE_TASK_RUNS: "任务基线/候选运行或配对缺失",
+    INCOMPLETE_MATRIX: "实验运行矩阵不完整",
+  };
+
+  const GRADING_KIND_LABEL = {
+    initial: "原始评分",
+    regrade: "离线重评",
+  };
+
+  const EVIDENCE_SOURCE_LABEL = {
+    independent_runtime_audit: "独立运行审计",
+    reconstructed_from_trace_events: "轨迹事件重建",
+    original_run_unarchived: "原始运行未归档",
+  };
+
+  const INPUT_KEYS = ["input", "args", "arguments", "prompt", "messages", "request"];
+  const OUTPUT_KEYS = ["output", "result", "content", "response", "final_response", "text", "plan", "message"];
+  const ERROR_KEYS = ["error", "stderr", "exception", "detail"];
+
+  /* --------------------------------------------------------------------------
+   * Security & Redaction Helpers
+   * -------------------------------------------------------------------------- */
+
+  function safeHref(raw) {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith("#") || trimmed.startsWith("./") || trimmed.startsWith("/")) {
+      return trimmed;
+    }
+    try {
+      const base =
+        typeof location !== "undefined" && location.href ? location.href : "http://127.0.0.1/";
+      const parsed = new URL(trimmed, base);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.href;
+      }
+      return null;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function scrubText(text) {
+    if (typeof text !== "string" || !text) return text;
+    let cleaned = text.replace(BEARER_RE, "$1[REDACTED]");
+    cleaned = cleaned.replace(KNOWN_KEY_RE, "[REDACTED]");
+    cleaned = cleaned.replace(KV_SECRET_RE, function (match, prefix, rawVal) {
+      const unquoted =
+        rawVal.length >= 2 && (rawVal[0] === '"' || rawVal[0] === "'") && rawVal[0] === rawVal[rawVal.length - 1]
+          ? rawVal.slice(1, -1)
+          : rawVal;
+      if (!unquoted || unquoted === "[REDACTED]" || /^(bearer|basic)$/i.test(unquoted)) {
+        return match;
+      }
+      if (rawVal.startsWith('"') && rawVal.endsWith('"')) return prefix + '"[REDACTED]"';
+      if (rawVal.startsWith("'") && rawVal.endsWith("'")) return prefix + "'[REDACTED]'";
+      return prefix + "[REDACTED]";
+    });
+    return cleaned;
+  }
+
+  function jsonHasDuplicateKeys(text, startDepth) {
+    let pos = 0;
+    const len = text.length;
+
+    function skipWs() {
+      while (pos < len) {
+        const ch = text.charCodeAt(pos);
+        if (ch === 32 || ch === 9 || ch === 10 || ch === 13) pos++;
+        else break;
+      }
+    }
+
+    function readJsonString(decode) {
+      if (pos >= len || text.charCodeAt(pos) !== 34) return null;
+      const start = pos;
+      pos++;
+      while (pos < len) {
+        const ch = text.charCodeAt(pos);
+        if (ch === 92) {
+          pos += 2;
+          continue;
+        }
+        if (ch === 34) {
+          pos++;
+          return decode ? JSON.parse(text.slice(start, pos)) : true;
+        }
+        pos++;
+      }
+      return null;
+    }
+
+    function scan(depth) {
+      if (depth > 32) return true;
+      skipWs();
+      if (pos >= len) return true;
+      const ch = text.charCodeAt(pos);
+      if (ch === 123) {
+        pos++;
+        skipWs();
+        if (pos < len && text.charCodeAt(pos) === 125) {
+          pos++;
+          return false;
+        }
+        const seenKeys = new Set();
+        while (pos < len) {
+          skipWs();
+          const key = readJsonString(true);
+          if (key === null) return true;
+          if (seenKeys.has(key)) return true;
+          seenKeys.add(key);
+          skipWs();
+          if (pos >= len || text.charCodeAt(pos) !== 58) return true;
+          pos++;
+          if (scan(depth + 1)) return true;
+          skipWs();
+          if (pos >= len) return true;
+          const sep = text.charCodeAt(pos);
+          if (sep === 44) {
+            pos++;
+            continue;
+          }
+          if (sep === 125) {
+            pos++;
+            return false;
+          }
+          return true;
+        }
+        return true;
+      }
+      if (ch === 91) {
+        pos++;
+        skipWs();
+        if (pos < len && text.charCodeAt(pos) === 93) {
+          pos++;
+          return false;
+        }
+        while (pos < len) {
+          if (scan(depth + 1)) return true;
+          skipWs();
+          if (pos >= len) return true;
+          const sep = text.charCodeAt(pos);
+          if (sep === 44) {
+            pos++;
+            continue;
+          }
+          if (sep === 93) {
+            pos++;
+            return false;
+          }
+          return true;
+        }
+        return true;
+      }
+      if (ch === 34) {
+        return readJsonString(false) === null;
+      }
+      const start = pos;
+      while (pos < len) {
+        const c = text.charCodeAt(pos);
+        if (
+          c === 32 || c === 9 || c === 10 || c === 13 ||
+          c === 44 || c === 93 || c === 125
+        ) {
+          break;
+        }
+        pos++;
+      }
+      return pos === start;
+    }
+
+    if (scan(startDepth)) return true;
+    skipWs();
+    return pos !== len;
+  }
+
+  function scrubForDisplay(value, stats, seen, depth, changeState) {
+    if (depth === undefined) depth = 0;
+    if (seen === undefined) seen = new WeakSet();
+    if (depth > 32) {
+      if (changeState) changeState.changed = true;
+      return "[TRUNCATED_DEPTH]";
+    }
+    if (value === null || value === undefined) return value;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (
+        (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (trimmed.startsWith("[") && trimmed.endsWith("]"))
+      ) {
+        try {
+          const parsed = JSON.parse(value);
+          const nestedChange = { changed: false };
+          const scrubbed = scrubForDisplay(parsed, stats, seen, depth + 1, nestedChange);
+          if (!nestedChange.changed && !jsonHasDuplicateKeys(value, depth + 1)) {
+            return value;
+          }
+          if (changeState) changeState.changed = true;
+          return JSON.stringify(scrubbed, null, 2);
+        } catch (_err) {
+          const cleaned = scrubText(value);
+          if (cleaned !== value && changeState) changeState.changed = true;
+          return cleaned;
+        }
+      }
+      const cleaned = scrubText(value);
+      if (cleaned !== value && changeState) changeState.changed = true;
+      return cleaned;
+    }
+    if (typeof value !== "object") return value;
+    if (seen.has(value)) {
+      if (changeState) changeState.changed = true;
+      return "[CIRCULAR]";
+    }
+    seen.add(value);
+    if (Array.isArray(value)) {
+      return value.map(function (item) {
+        return scrubForDisplay(item, stats, seen, depth + 1, changeState);
+      });
+    }
+    const out = {};
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const lower = key.toLowerCase();
+      const val = value[key];
+      if (PRIVATE_REASONING_KEYS.has(lower)) {
+        if (val !== null && val !== undefined && val !== "") {
+          if (stats) stats.hiddenReasoningCount = (stats.hiddenReasoningCount || 0) + 1;
+          if (val !== "[已隐藏内部推理字段]" && changeState) changeState.changed = true;
+          out[key] = "[已隐藏内部推理字段]";
+        } else {
+          out[key] = val;
+        }
+        continue;
+      }
+      if (
+        NUMERIC_NON_SECRET_KEYS.has(lower) &&
+        typeof val === "number" &&
+        Number.isFinite(val)
+      ) {
+        out[key] = val;
+        continue;
+      }
+      if (SECRET_KEY_RE.test(key) && val !== null && val !== undefined && val !== "") {
+        if (stats) stats.redactedSecretCount = (stats.redactedSecretCount || 0) + 1;
+        if (val !== "[REDACTED]" && changeState) changeState.changed = true;
+        out[key] = "[REDACTED]";
+        continue;
+      }
+      out[key] = scrubForDisplay(val, stats, seen, depth + 1, changeState);
+    }
+    return out;
+  }
+
+  function safeJsonString(value, indent) {
+    const scrubbed = scrubForDisplay(value);
+    try {
+      return JSON.stringify(scrubbed, null, indent === undefined ? 2 : indent);
+    } catch (_err) {
+      return String(scrubbed);
+    }
+  }
+
+  function sanitizeFilename(name) {
+    return String(name || "data")
+      .replace(/[^a-zA-Z0-9._-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 80) || "data";
+  }
+
+  /* --------------------------------------------------------------------------
+   * Safe DOM Builders (zero innerHTML anywhere)
+   * -------------------------------------------------------------------------- */
+
+  function el(tag, opts, children) {
+    const node = document.createElement(tag);
+    if (opts) {
+      if (opts.className) node.className = opts.className;
+      if (opts.id) node.id = opts.id;
+      if (opts.text !== undefined && opts.text !== null) node.textContent = String(opts.text);
+      if (opts.type) node.type = opts.type;
+      if (opts.title) node.title = String(opts.title);
+      if (opts.attrs) {
+        const attrKeys = Object.keys(opts.attrs);
+        for (let i = 0; i < attrKeys.length; i++) {
+          const k = attrKeys[i];
+          const v = opts.attrs[k];
+          if (v === undefined || v === null || v === false) continue;
+          if (k === "href") {
+            const safe = safeHref(String(v));
+            if (safe !== null) node.setAttribute("href", safe);
+            continue;
+          }
+          if (v === true) node.setAttribute(k, "");
+          else node.setAttribute(k, String(v));
+        }
+      }
+      if (opts.dataset) {
+        const dKeys = Object.keys(opts.dataset);
+        for (let i = 0; i < dKeys.length; i++) {
+          const k = dKeys[i];
+          if (opts.dataset[k] !== undefined && opts.dataset[k] !== null) {
+            node.dataset[k] = String(opts.dataset[k]);
+          }
+        }
+      }
+      if (opts.on) {
+        const eKeys = Object.keys(opts.on);
+        for (let i = 0; i < eKeys.length; i++) {
+          node.addEventListener(eKeys[i], opts.on[eKeys[i]]);
+        }
+      }
+    }
+    appendChildren(node, children);
+    return node;
+  }
+
+  function svgEl(tag, attrs, children) {
+    const node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      const keys = Object.keys(attrs);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = attrs[k];
+        if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+      }
+    }
+    appendChildren(node, children);
+    return node;
+  }
+
+  function appendChildren(parent, children) {
+    if (children === undefined || children === null || children === false) return;
+    if (Array.isArray(children)) {
+      for (let i = 0; i < children.length; i++) {
+        appendChildren(parent, children[i]);
+      }
+      return;
+    }
+    if (typeof children === "object" && typeof children.nodeType === "number") {
+      parent.appendChild(children);
+    } else {
+      parent.appendChild(document.createTextNode(String(children)));
+    }
+  }
+
+  function clearNode(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  /* --------------------------------------------------------------------------
+   * Formatters & Pure Data Helpers
+   * -------------------------------------------------------------------------- */
+
+  function formatUtc(iso) {
+    if (!iso || typeof iso !== "string") return "未记录";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const pad = function (n) {
+      return String(n).padStart(2, "0");
+    };
+    return (
+      d.getUTCFullYear() +
+      "-" +
+      pad(d.getUTCMonth() + 1) +
+      "-" +
+      pad(d.getUTCDate()) +
+      " " +
+      pad(d.getUTCHours()) +
+      ":" +
+      pad(d.getUTCMinutes()) +
+      ":" +
+      pad(d.getUTCSeconds()) +
+      " UTC"
+    );
+  }
+
+  function formatShortDate(iso) {
+    if (!iso || typeof iso !== "string") return "----/--/--";
+    const m = iso.match(/^(\d{4}-\d{2}-\d{2})/);
+    return m ? m[1] : iso.slice(0, 10);
+  }
+
+  function formatDuration(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms)) return "未记录";
+    if (ms < 1000) return Math.round(ms) + " ms";
+    return (ms / 1000).toFixed(2) + " s";
+  }
+
+  function formatUsage(usage) {
+    if (!usage || typeof usage !== "object") return "无";
+    const keys = Object.keys(usage).filter(function (k) {
+      return typeof usage[k] === "number" && Number.isFinite(usage[k]);
+    });
+    if (!keys.length) return "无";
+    return keys
+      .map(function (k) {
+        return k + "=" + usage[k];
+      })
+      .join(", ");
+  }
+
+  function sumTraceUsage(trace) {
+    if (!trace || !Array.isArray(trace.events)) return null;
+    const totals = {};
+    let hasAny = false;
+    for (let i = 0; i < trace.events.length; i++) {
+      const u = trace.events[i] && trace.events[i].usage;
+      if (!u || typeof u !== "object") continue;
+      const keys = Object.keys(u);
+      for (let j = 0; j < keys.length; j++) {
+        const k = keys[j];
+        if (typeof u[k] === "number" && Number.isFinite(u[k])) {
+          totals[k] = (totals[k] || 0) + u[k];
+          hasAny = true;
+        }
+      }
+    }
+    return hasAny ? totals : null;
+  }
+
+  function formatValueCompact(val, maxLen) {
+    const limit = maxLen === undefined ? 110 : maxLen;
+    if (val === undefined) return "—";
+    if (val === null) return "null";
+    const scrubbed = scrubForDisplay(val);
+    let str;
+    if (typeof scrubbed === "string") {
+      str = scrubbed.replace(/\s+/g, " ").trim();
+    } else {
+      try {
+        str = JSON.stringify(scrubbed);
+      } catch (_err) {
+        str = String(scrubbed);
+      }
+    }
+    if (str.length > limit) return str.slice(0, limit - 1) + "…";
+    return str;
+  }
+
+  function formatValueFull(val) {
+    if (val === undefined) return "（未设置）";
+    if (val === null) return "null";
+    const scrubbed = scrubForDisplay(val);
+    if (typeof scrubbed === "string") return scrubbed;
+    return safeJsonString(scrubbed, 2);
+  }
+
+  function summarizeEventPayload(ev) {
+    if (!ev || typeof ev !== "object") return "";
+    const p = ev.payload;
+    if (!p || typeof p !== "object") return "";
+    const parts = [];
+    const toolName = p.tool || p.name || p.tool_name;
+    if (toolName) parts.push(String(toolName));
+    if (p.args !== undefined) parts.push("args=" + formatValueCompact(p.args, 68));
+    else if (p.arguments !== undefined) parts.push("args=" + formatValueCompact(p.arguments, 68));
+    else if (p.input !== undefined) parts.push("in=" + formatValueCompact(p.input, 68));
+    if (p.status !== undefined) parts.push("status=" + formatValueCompact(p.status, 28));
+    if (p.error !== undefined && p.error) parts.push("err=" + formatValueCompact(p.error, 58));
+    else if (p.stderr !== undefined && p.stderr) parts.push("stderr=" + formatValueCompact(p.stderr, 58));
+    if (parts.length) return parts.join(" · ");
+    const candidateKeys = ["text", "message", "final_response", "response", "content", "result", "output", "plan", "summary"];
+    for (let i = 0; i < candidateKeys.length; i++) {
+      const k = candidateKeys[i];
+      if (p[k] !== undefined && p[k] !== null && p[k] !== "") {
+        return formatValueCompact(p[k], 96);
+      }
+    }
+    const keys = Object.keys(p);
+    if (!keys.length) return "";
+    return keys
+      .slice(0, 3)
+      .map(function (k) {
+        return k + "=" + formatValueCompact(p[k], 32);
+      })
+      .join(" · ");
+  }
+
+  function evaluateTraceStatus(trace) {
+    if (!trace) {
+      return {
+        exists: false,
+        effectivePassed: null,
+        rawPassed: null,
+        isUngraded: false,
+        isContradicted: false,
+        hasError: false,
+        graderPassed: null,
+        assertionFailed: false,
+        failedAssertionCount: 0,
+        contradictions: [],
+        symbol: "○",
+        text: "缺失",
+        cls: "ink-muted",
+      };
+    }
+    const rawPassed = trace.passed;
+    const hasError = Boolean(trace.error);
+    const grader =
+      trace.metadata &&
+      typeof trace.metadata.grader === "object" &&
+      trace.metadata.grader !== null
+        ? trace.metadata.grader
+        : null;
+    const graderPassed =
+      grader && typeof grader.passed === "boolean" ? grader.passed : null;
+    const assertions =
+      grader && Array.isArray(grader.assertions) ? grader.assertions : [];
+    let failedAssertionCount = 0;
+    for (let i = 0; i < assertions.length; i++) {
+      const a = assertions[i];
+      if (a && typeof a === "object" && a.passed === false) {
+        failedAssertionCount++;
+      }
+    }
+    const assertionFailed = failedAssertionCount > 0;
+    const isUngraded = rawPassed !== true && rawPassed !== false;
+    const contradictions = [];
+
+    if (rawPassed === true) {
+      if (hasError) contradictions.push("存在 trace.error");
+      if (graderPassed === false) contradictions.push("grader.passed 为 false");
+      if (assertionFailed) contradictions.push(failedAssertionCount + " 条断言失败");
+    } else if (rawPassed === false && graderPassed === true) {
+      contradictions.push("grader.passed 为 true");
+    }
+    if (graderPassed === true && assertionFailed) {
+      contradictions.push("grader.passed 为 true 但有 " + failedAssertionCount + " 条断言失败");
+    }
+
+    const effectivePassed =
+      rawPassed === true && !hasError && graderPassed !== false && !assertionFailed;
+    const isContradicted = contradictions.length > 0;
+
+    let symbol = "—";
+    let text = "未评分（按失败计）";
+    let cls = "ink-warn";
+    if (effectivePassed) {
+      symbol = "✓";
+      text = "通过";
+      cls = "ink-ok";
+    } else if (isUngraded) {
+      if (hasError || graderPassed === false || assertionFailed) {
+        symbol = "✗";
+        text = hasError ? "失败/错误（未评分）" : "未通过（未评分）";
+        cls = "ink-bad";
+      }
+    } else if (rawPassed === true) {
+      symbol = "✗";
+      text = hasError ? "失败/错误（原标通过）" : "未通过（原标通过）";
+      cls = "ink-bad";
+    } else {
+      symbol = "✗";
+      text = hasError ? "失败/错误" : graderPassed === true ? "未通过（原标失败）" : "未通过";
+      cls = "ink-bad";
+    }
+
+    return {
+      exists: true,
+      effectivePassed: effectivePassed,
+      rawPassed: rawPassed,
+      isUngraded: isUngraded,
+      isContradicted: isContradicted,
+      hasError: hasError,
+      graderPassed: graderPassed,
+      assertionFailed: assertionFailed,
+      failedAssertionCount: failedAssertionCount,
+      contradictions: contradictions,
+      symbol: symbol,
+      text: text,
+      cls: cls,
+    };
+  }
+
+  function formatRawFlagSummary(status) {
+    if (!status || !status.exists) return "";
+    const parts = ["trace.passed=" + String(status.rawPassed)];
+    if (status.graderPassed !== null) {
+      parts.push("grader.passed=" + String(status.graderPassed));
+    }
+    if (status.failedAssertionCount > 0) {
+      parts.push("失败断言 " + status.failedAssertionCount);
+    }
+    return parts.join(" · ");
+  }
+
+  function classifyTaskComparison(mc, taskEntry) {
+    let partialSingleSided = false;
+    let singleSidedTrialCount = 0;
+    if (taskEntry && Array.isArray(taskEntry.trials)) {
+      for (let i = 0; i < taskEntry.trials.length; i++) {
+        const tr = taskEntry.trials[i];
+        if ((tr.baseline && !tr.candidate) || (!tr.baseline && tr.candidate)) {
+          singleSidedTrialCount++;
+        }
+      }
+      if (singleSidedTrialCount > 0) partialSingleSided = true;
+    }
+    if (mc && mc.baseline && mc.candidate && mc.baseline.k !== mc.candidate.k) {
+      partialSingleSided = true;
+    }
+    if (!mc) {
+      const hasOnlyBase =
+        taskEntry &&
+        taskEntry.trials.length > 0 &&
+        taskEntry.trials.every(function (tr) {
+          return tr.baseline && !tr.candidate;
+        });
+      const hasOnlyCand =
+        taskEntry &&
+        taskEntry.trials.length > 0 &&
+        taskEntry.trials.every(function (tr) {
+          return tr.candidate && !tr.baseline;
+        });
+      if (hasOnlyBase) {
+        return {
+          label: "仅基线（缺候选）",
+          shortLabel: "缺候选",
+          cls: "ink-warn",
+          singleSided: true,
+          partialSingleSided: true,
+          singleSidedTrialCount: singleSidedTrialCount,
+          backendStatus: "",
+        };
+      }
+      if (hasOnlyCand) {
+        return {
+          label: "仅候选（缺基线）",
+          shortLabel: "缺基线",
+          cls: "ink-warn",
+          singleSided: true,
+          partialSingleSided: true,
+          singleSidedTrialCount: singleSidedTrialCount,
+          backendStatus: "",
+        };
+      }
+      return {
+        label: "未对比",
+        shortLabel: "未对比",
+        cls: "ink-muted",
+        singleSided: false,
+        partialSingleSided: partialSingleSided,
+        singleSidedTrialCount: singleSidedTrialCount,
+        backendStatus: "",
+      };
+    }
+    const hasBase = Boolean(mc.baseline);
+    const hasCand = Boolean(mc.candidate);
+    if (!hasBase && hasCand) {
+      return {
+        label: mc.candidate.is_flaky ? "仅候选（缺基线，波动）" : "仅候选（缺基线）",
+        shortLabel: "缺基线",
+        cls: "ink-warn",
+        singleSided: true,
+        partialSingleSided: true,
+        singleSidedTrialCount: singleSidedTrialCount,
+        backendStatus: mc.status || "",
+      };
+    }
+    if (hasBase && !hasCand) {
+      const isReg = mc.status === "regressed";
+      return {
+        label: isReg
+          ? "仅基线（缺候选，回归）"
+          : mc.baseline.is_flaky
+            ? "仅基线（缺候选，波动）"
+            : "仅基线（缺候选）",
+        shortLabel: "缺候选",
+        cls: isReg ? "ink-bad" : "ink-warn",
+        singleSided: true,
+        partialSingleSided: true,
+        singleSidedTrialCount: singleSidedTrialCount,
+        backendStatus: mc.status || "",
+      };
+    }
+    if (!hasBase && !hasCand) {
+      return {
+        label: "双侧缺失",
+        shortLabel: "双侧缺失",
+        cls: "ink-warn",
+        singleSided: false,
+        partialSingleSided: false,
+        singleSidedTrialCount: 0,
+        backendStatus: mc.status || "",
+      };
+    }
+    const label = TASK_STATUS_LABEL[mc.status] || mc.status || "未对比";
+    const cls =
+      mc.status === "improved"
+        ? "ink-ok"
+        : mc.status === "regressed"
+          ? "ink-bad"
+          : mc.status === "flaky"
+            ? "ink-warn"
+            : "ink-muted";
+    return {
+      label: label,
+      shortLabel: label,
+      cls: cls,
+      singleSided: false,
+      partialSingleSided: partialSingleSided,
+      singleSidedTrialCount: singleSidedTrialCount,
+      backendStatus: mc.status || "",
+    };
+  }
+
+  function computeCompleteness(bundle) {
+    const metrics = (bundle && bundle.metrics) || {};
+    const config = (bundle && bundle.config) || {};
+    const tasks = Array.isArray(bundle && bundle.tasks) ? bundle.tasks : [];
+    const runs = Array.isArray(bundle && bundle.runs) ? bundle.runs : [];
+    const missingRuns = Array.isArray(metrics.missing_runs) ? metrics.missing_runs : [];
+    const trialsCfg =
+      typeof config.trials === "number" && config.trials > 0 ? config.trials : null;
+    const expectedCount =
+      typeof metrics.expected_run_count === "number"
+        ? metrics.expected_run_count
+        : trialsCfg !== null && tasks.length > 0
+          ? tasks.length * trialsCfg * 2
+          : null;
+    const runCount = runs.length;
+    const explicitComplete = typeof metrics.complete === "boolean" ? metrics.complete : null;
+    const inferredComplete =
+      explicitComplete !== null
+        ? explicitComplete && missingRuns.length === 0
+        : missingRuns.length === 0 && (expectedCount === null ? runCount > 0 : runCount >= expectedCount);
+    let infraErrorCount = 0;
+    let contradictedCount = 0;
+    for (let i = 0; i < runs.length; i++) {
+      const r = runs[i];
+      if (!r) continue;
+      if (r.error) infraErrorCount++;
+      if (evaluateTraceStatus(r).isContradicted) contradictedCount++;
+    }
+    const baseVer = config.baseline_version || "";
+    const candVer = config.candidate_version || "";
+    let pairedTrialCount = 0;
+    const singleSidedTrials = [];
+    if (baseVer && candVer && baseVer !== candVer) {
+      const slotMap = new Map();
+      for (let i = 0; i < runs.length; i++) {
+        const r = runs[i];
+        if (!r || !r.task_id) continue;
+        const trialIdx = typeof r.trial_index === "number" ? r.trial_index : 0;
+        const key = r.task_id + "\0" + trialIdx;
+        if (!slotMap.has(key)) {
+          slotMap.set(key, { task_id: r.task_id, trial_index: trialIdx, hasBase: false, hasCand: false });
+        }
+        const entry = slotMap.get(key);
+        if (r.agent_version === baseVer) entry.hasBase = true;
+        else if (r.agent_version === candVer) entry.hasCand = true;
+      }
+      slotMap.forEach(function (entry) {
+        if (entry.hasBase && entry.hasCand) {
+          pairedTrialCount++;
+        } else if (entry.hasBase || entry.hasCand) {
+          singleSidedTrials.push({
+            task_id: entry.task_id,
+            trial_index: entry.trial_index,
+            presentSide: entry.hasBase ? "baseline" : "candidate",
+            missingSide: entry.hasBase ? "candidate" : "baseline",
+          });
+        }
+      });
+      singleSidedTrials.sort(function (a, b) {
+        if (a.task_id !== b.task_id) return a.task_id < b.task_id ? -1 : 1;
+        return a.trial_index - b.trial_index;
+      });
+    }
+    return {
+      runCount: runCount,
+      expectedCount: expectedCount,
+      missingRuns: missingRuns,
+      complete: inferredComplete,
+      explicitComplete: explicitComplete,
+      hasInfraErrors: infraErrorCount > 0,
+      infraErrorCount: infraErrorCount,
+      contradictedCount: contradictedCount,
+      pairedTrialCount: pairedTrialCount,
+      singleSidedTrials: singleSidedTrials,
+      singleSidedTrialCount: singleSidedTrials.length,
+    };
+  }
+
+  function formatMissingRun(entry) {
+    if (typeof entry === "string") return entry;
+    if (!entry || typeof entry !== "object") return String(entry);
+    const pieces = [];
+    if (entry.task_id) pieces.push(entry.task_id);
+    if (entry.agent_version) pieces.push(entry.agent_version);
+    if (entry.trial_index !== undefined && entry.trial_index !== null) {
+      pieces.push("trial " + entry.trial_index);
+    }
+    if (entry.role) pieces.push(entry.role);
+    if (entry.reason) pieces.push("(" + entry.reason + ")");
+    return pieces.length ? pieces.join(" · ") : safeJsonString(entry, 0);
+  }
+
+  /* --------------------------------------------------------------------------
+   * Task / Trial Indexer (never drops failed, incomplete, or unpaired runs)
+   * -------------------------------------------------------------------------- */
+
+  function buildTrialIndex(bundle) {
+    const config = (bundle && bundle.config) || {};
+    const baseVer = config.baseline_version || null;
+    const candVer = config.candidate_version || null;
+    const tasksMeta = Array.isArray(bundle && bundle.tasks) ? bundle.tasks : [];
+    const runs = Array.isArray(bundle && bundle.runs) ? bundle.runs : [];
+    const comparisons = Array.isArray(bundle && bundle.comparisons) ? bundle.comparisons : [];
+    const taskComparisons = Array.isArray(bundle && bundle.metrics && bundle.metrics.comparisons)
+      ? bundle.metrics.comparisons
+      : [];
+
+    const traceById = new Map();
+    for (let i = 0; i < runs.length; i++) {
+      const t = runs[i];
+      if (t && t.trace_id) traceById.set(t.trace_id, t);
+    }
+
+    const usedTraceIds = new Set();
+    const usedRunObjs = new Set();
+    const taskMap = new Map();
+
+    function ensureTask(taskId) {
+      if (!taskMap.has(taskId)) {
+        taskMap.set(taskId, {
+          task_id: taskId,
+          title: "",
+          description: "",
+          split: "",
+          metricsComparison: null,
+          trials: new Map(),
+        });
+      }
+      return taskMap.get(taskId);
+    }
+
+    for (let i = 0; i < tasksMeta.length; i++) {
+      const tm = tasksMeta[i];
+      if (!tm || !tm.id) continue;
+      const entry = ensureTask(tm.id);
+      entry.title = tm.title || "";
+      entry.description = tm.description || "";
+      entry.split = tm.split || "";
+    }
+
+    for (let i = 0; i < taskComparisons.length; i++) {
+      const mc = taskComparisons[i];
+      if (!mc || !mc.task_id) continue;
+      const entry = ensureTask(mc.task_id);
+      entry.metricsComparison = mc;
+    }
+
+    function findRunFallback(taskId, version, trialIndex) {
+      for (let i = 0; i < runs.length; i++) {
+        const r = runs[i];
+        if (!r || usedRunObjs.has(r)) continue;
+        if (r.task_id === taskId && r.trial_index === trialIndex && (!version || r.agent_version === version)) {
+          return r;
+        }
+      }
+      return null;
+    }
+
+    for (let i = 0; i < comparisons.length; i++) {
+      const cmp = comparisons[i];
+      if (!cmp || !cmp.task_id) continue;
+      const trialIdx = typeof cmp.trial_index === "number" ? cmp.trial_index : 0;
+      const taskEntry = ensureTask(cmp.task_id);
+      let baseTrace = cmp.baseline_trace_id ? traceById.get(cmp.baseline_trace_id) || null : null;
+      let candTrace = cmp.candidate_trace_id ? traceById.get(cmp.candidate_trace_id) || null : null;
+      if (!baseTrace && baseVer) baseTrace = findRunFallback(cmp.task_id, baseVer, trialIdx);
+      if (!candTrace && candVer) candTrace = findRunFallback(cmp.task_id, candVer, trialIdx);
+      if (baseTrace) {
+        usedRunObjs.add(baseTrace);
+        if (baseTrace.trace_id) usedTraceIds.add(baseTrace.trace_id);
+      }
+      if (candTrace) {
+        usedRunObjs.add(candTrace);
+        if (candTrace.trace_id) usedTraceIds.add(candTrace.trace_id);
+      }
+      taskEntry.trials.set(trialIdx, {
+        task_id: cmp.task_id,
+        trial_index: trialIdx,
+        baseline_trace_id: cmp.baseline_trace_id || (baseTrace && baseTrace.trace_id) || "",
+        candidate_trace_id: cmp.candidate_trace_id || (candTrace && candTrace.trace_id) || "",
+        baseline: baseTrace,
+        candidate: candTrace,
+        diff: cmp.diff || null,
+        attribution: cmp.attribution || null,
+        comparisonRecord: cmp,
+      });
+    }
+
+    // Attach any remaining unpaired or uncompared runs honestly so nothing disappears.
+    for (let i = 0; i < runs.length; i++) {
+      const r = runs[i];
+      if (!r || !r.task_id) continue;
+      if (usedRunObjs.has(r) || (r.trace_id && usedTraceIds.has(r.trace_id))) continue;
+      const trialIdx = typeof r.trial_index === "number" ? r.trial_index : 0;
+      const taskEntry = ensureTask(r.task_id);
+      if (!taskEntry.trials.has(trialIdx)) {
+        taskEntry.trials.set(trialIdx, {
+          task_id: r.task_id,
+          trial_index: trialIdx,
+          baseline_trace_id: "",
+          candidate_trace_id: "",
+          baseline: null,
+          candidate: null,
+          diff: null,
+          attribution: null,
+          comparisonRecord: null,
+        });
+      }
+      const slot = taskEntry.trials.get(trialIdx);
+      const isCand = candVer && r.agent_version === candVer && (!baseVer || r.agent_version !== baseVer);
+      if (isCand && !slot.candidate) {
+        slot.candidate = r;
+        slot.candidate_trace_id = r.trace_id || "";
+      } else if (!slot.baseline) {
+        slot.baseline = r;
+        slot.baseline_trace_id = r.trace_id || "";
+      } else if (!slot.candidate) {
+        slot.candidate = r;
+        slot.candidate_trace_id = r.trace_id || "";
+      }
+      usedRunObjs.add(r);
+      if (r.trace_id) usedTraceIds.add(r.trace_id);
+    }
+
+    const orderedTasks = [];
+    taskMap.forEach(function (taskEntry) {
+      const trialList = Array.from(taskEntry.trials.values()).sort(function (a, b) {
+        return a.trial_index - b.trial_index;
+      });
+      if (!taskEntry.title) {
+        for (let i = 0; i < trialList.length; i++) {
+          const t = trialList[i].candidate || trialList[i].baseline;
+          if (t && t.metadata && t.metadata.task_title) {
+            taskEntry.title = String(t.metadata.task_title);
+            break;
+          }
+        }
+      }
+      orderedTasks.push({
+        task_id: taskEntry.task_id,
+        title: taskEntry.title,
+        description: taskEntry.description,
+        split: taskEntry.split,
+        metricsComparison: taskEntry.metricsComparison,
+        trials: trialList,
+      });
+    });
+
+    return orderedTasks;
+  }
+
+  /* --------------------------------------------------------------------------
+   * Exact Event Sequence Alignment matching diff_engine.py EventDiff indices
+   * -------------------------------------------------------------------------- */
+
+  function sortTraceEvents(trace) {
+    if (!trace || !Array.isArray(trace.events)) return [];
+    return trace.events
+      .map(function (ev, idx) {
+        return { ev: ev, origIdx: idx };
+      })
+      .sort(function (a, b) {
+        const sa = typeof a.ev.seq === "number" ? a.ev.seq : a.origIdx;
+        const sb = typeof b.ev.seq === "number" ? b.ev.seq : b.origIdx;
+        if (sa !== sb) return sa - sb;
+        return a.origIdx - b.origIdx;
+      })
+      .map(function (item) {
+        return item.ev;
+      });
+  }
+
+  function alignTraceEvents(baseTrace, candTrace, diff, attribution) {
+    const baseEvents = sortTraceEvents(baseTrace);
+    const candEvents = sortTraceEvents(candTrace);
+    const B = baseEvents.length;
+    const C = candEvents.length;
+    const allDiffs = diff && Array.isArray(diff.all_diffs) ? diff.all_diffs : [];
+    const fd = diff && diff.first_divergence ? diff.first_divergence : null;
+    const evidenceSet = new Set(
+      attribution && Array.isArray(attribution.evidence_event_ids)
+        ? attribution.evidence_event_ids
+        : []
+    );
+
+    const hasBothTraces = Boolean(baseTrace && candTrace);
+    const rows = [];
+
+    if (!hasBothTraces) {
+      const onlyBase = Boolean(baseTrace && !candTrace);
+      const list = onlyBase ? baseEvents : candEvents;
+      for (let i = 0; i < list.length; i++) {
+        const ev = list[i];
+        rows.push({
+          step: i,
+          key: "step-" + i,
+          kind: onlyBase ? "base_only" : "cand_only",
+          bi: onlyBase ? i : null,
+          ci: onlyBase ? null : i,
+          baseEv: onlyBase ? ev : null,
+          candEv: onlyBase ? null : ev,
+          diff: null,
+          isFirstDiv: false,
+          isEvidence: Boolean(ev && ev.event_id && evidenceSet.has(ev.event_id)),
+        });
+      }
+      return rows;
+    }
+
+    const changedByB = new Map();
+    const changedByC = new Map();
+    const removedByB = new Map();
+    const addedByC = new Map();
+
+    for (let i = 0; i < allDiffs.length; i++) {
+      const d = allDiffs[i];
+      if (!d) continue;
+      if (d.kind === "changed") {
+        if (typeof d.baseline_index === "number") changedByB.set(d.baseline_index, d);
+        if (typeof d.candidate_index === "number") changedByC.set(d.candidate_index, d);
+      } else if (d.kind === "removed") {
+        if (typeof d.baseline_index === "number") removedByB.set(d.baseline_index, d);
+      } else if (d.kind === "added") {
+        if (typeof d.candidate_index === "number") addedByC.set(d.candidate_index, d);
+      }
+    }
+
+    const usedB = new Set();
+    const usedC = new Set();
+    let bi = 0;
+    let ci = 0;
+
+    function pushRow(kind, bIdx, cIdx, d) {
+      const baseEv = bIdx !== null && bIdx >= 0 && bIdx < B ? baseEvents[bIdx] : null;
+      const candEv = cIdx !== null && cIdx >= 0 && cIdx < C ? candEvents[cIdx] : null;
+      const isEvidence = Boolean(
+        (baseEv && baseEv.event_id && evidenceSet.has(baseEv.event_id)) ||
+          (candEv && candEv.event_id && evidenceSet.has(candEv.event_id))
+      );
+      let isFirstDiv = false;
+      if (fd && fd.kind !== "final_state") {
+        const fed = fd.event_diff || null;
+        if (fed && d && fed === d) {
+          isFirstDiv = true;
+        } else if (fd.kind === kind) {
+          if (kind === "added" && fd.candidate_index === cIdx) isFirstDiv = true;
+          else if (kind === "removed" && fd.baseline_index === bIdx) isFirstDiv = true;
+          else if (
+            kind === "changed" &&
+            fd.baseline_index === bIdx &&
+            fd.candidate_index === cIdx
+          ) {
+            isFirstDiv = true;
+          }
+        }
+      }
+      if (bIdx !== null) usedB.add(bIdx);
+      if (cIdx !== null) usedC.add(cIdx);
+      const step = rows.length;
+      rows.push({
+        step: step,
+        key: "step-" + step,
+        kind: kind,
+        bi: bIdx,
+        ci: cIdx,
+        baseEv: baseEv,
+        candEv: candEv,
+        diff: d || null,
+        isFirstDiv: isFirstDiv,
+        isEvidence: isEvidence,
+      });
+    }
+
+    let guard = 0;
+    const maxIter = (B + C + 4) * 3;
+    while ((bi < B || ci < C) && guard < maxIter) {
+      guard++;
+      while (bi < B && usedB.has(bi)) bi++;
+      while (ci < C && usedC.has(ci)) ci++;
+      if (bi >= B && ci >= C) break;
+
+      if (bi < B && removedByB.has(bi)) {
+        pushRow("removed", bi, null, removedByB.get(bi));
+        continue;
+      }
+      if (ci < C && addedByC.has(ci)) {
+        pushRow("added", null, ci, addedByC.get(ci));
+        continue;
+      }
+      if (bi < B && changedByB.has(bi)) {
+        const d = changedByB.get(bi);
+        const tc = typeof d.candidate_index === "number" ? d.candidate_index : null;
+        if (tc !== null && tc >= 0 && tc < C && !usedC.has(tc)) {
+          if (ci < tc && !changedByC.has(ci)) {
+            pushRow("added", null, ci, null);
+            continue;
+          }
+          pushRow("changed", bi, tc, d);
+          continue;
+        }
+        pushRow("changed", bi, null, d);
+        continue;
+      }
+      if (ci < C && changedByC.has(ci)) {
+        const d = changedByC.get(ci);
+        const tb = typeof d.baseline_index === "number" ? d.baseline_index : null;
+        if (tb !== null && tb >= 0 && tb < B && !usedB.has(tb)) {
+          if (bi < tb && !changedByB.has(bi)) {
+            pushRow("removed", bi, null, null);
+            continue;
+          }
+          pushRow("changed", tb, ci, d);
+          continue;
+        }
+        pushRow("added", null, ci, d);
+        continue;
+      }
+      if (bi < B && ci < C) {
+        pushRow("equal", bi, ci, null);
+        continue;
+      }
+      if (bi < B) {
+        pushRow("removed", bi, null, null);
+        continue;
+      }
+      if (ci < C) {
+        pushRow("added", null, ci, null);
+      }
+    }
+
+    return rows;
+  }
+
+  /* --------------------------------------------------------------------------
+   * Browser App State & Hash Routing
+   * -------------------------------------------------------------------------- */
+
+  const state = {
+    experiments: [],
+    listLoading: false,
+    listError: null,
+    selectedExpId: null,
+    bundle: null,
+    bundleLoading: false,
+    bundleError: null,
+    tasksIndex: [],
+    selectedTaskId: null,
+    selectedTrialIndex: null,
+    selectedRowKey: null,
+    alignedRows: [],
+    filterMode: "all", // "all" | "diff"
+    rawCache: new Map(), // key: `${expId}:${traceId}` -> {loading, text, error}
+    listAbort: null,
+    bundleAbort: null,
+  };
+
+  function readHashState() {
+    const raw = (typeof location !== "undefined" ? location.hash : "").replace(/^#/, "");
+    if (!raw || raw.indexOf("=") === -1) return {};
+    const params = new URLSearchParams(raw);
+    const out = {};
+    if (params.get("exp")) out.exp = params.get("exp");
+    if (params.get("task")) out.task = params.get("task");
+    if (params.get("trial") !== null && params.get("trial") !== "") {
+      const n = Number(params.get("trial"));
+      if (Number.isInteger(n) && n >= 0) out.trial = n;
+    }
+    if (params.get("ev")) out.ev = params.get("ev");
+    if (params.get("filter") === "diff" || params.get("filter") === "all") {
+      out.filter = params.get("filter");
+    }
+    return out;
+  }
+
+  function buildHashHref(overrides) {
+    const params = new URLSearchParams();
+    const exp = overrides.exp !== undefined ? overrides.exp : state.selectedExpId;
+    const task = overrides.task !== undefined ? overrides.task : state.selectedTaskId;
+    const trial = overrides.trial !== undefined ? overrides.trial : state.selectedTrialIndex;
+    const ev = overrides.ev !== undefined ? overrides.ev : state.selectedRowKey;
+    const filter = overrides.filter !== undefined ? overrides.filter : state.filterMode;
+    if (exp) params.set("exp", exp);
+    if (task) params.set("task", task);
+    if (trial !== null && trial !== undefined) params.set("trial", String(trial));
+    if (ev) params.set("ev", ev);
+    if (filter && filter !== "all") params.set("filter", filter);
+    const s = params.toString();
+    return s ? "#" + s : "#top";
+  }
+
+  function syncHash() {
+    if (typeof history === "undefined" || typeof location === "undefined") return;
+    const next = buildHashHref({});
+    if (location.hash !== next) {
+      history.replaceState(null, "", next);
+    }
+  }
+
+  function getActiveTask() {
+    for (let i = 0; i < state.tasksIndex.length; i++) {
+      if (state.tasksIndex[i].task_id === state.selectedTaskId) return state.tasksIndex[i];
+    }
+    return state.tasksIndex[0] || null;
+  }
+
+  function getActiveTrial() {
+    const task = getActiveTask();
+    if (!task) return null;
+    for (let i = 0; i < task.trials.length; i++) {
+      if (task.trials[i].trial_index === state.selectedTrialIndex) return task.trials[i];
+    }
+    return task.trials[0] || null;
+  }
+
+  function ensureValidSelection(preferred) {
+    const pref = preferred || {};
+    if (!state.tasksIndex.length) {
+      state.selectedTaskId = null;
+      state.selectedTrialIndex = null;
+      state.selectedRowKey = null;
+      state.alignedRows = [];
+      return;
+    }
+    const wantTask = pref.task !== undefined ? pref.task : state.selectedTaskId;
+    let taskObj = null;
+    for (let i = 0; i < state.tasksIndex.length; i++) {
+      if (state.tasksIndex[i].task_id === wantTask) {
+        taskObj = state.tasksIndex[i];
+        break;
+      }
+    }
+    if (!taskObj) taskObj = state.tasksIndex[0];
+    state.selectedTaskId = taskObj.task_id;
+
+    const wantTrial = pref.trial !== undefined ? pref.trial : state.selectedTrialIndex;
+    let trialObj = null;
+    for (let i = 0; i < taskObj.trials.length; i++) {
+      if (taskObj.trials[i].trial_index === wantTrial) {
+        trialObj = taskObj.trials[i];
+        break;
+      }
+    }
+    if (!trialObj) trialObj = taskObj.trials[0] || null;
+    state.selectedTrialIndex = trialObj ? trialObj.trial_index : null;
+
+    state.alignedRows = trialObj
+      ? alignTraceEvents(trialObj.baseline, trialObj.candidate, trialObj.diff, trialObj.attribution)
+      : [];
+
+    const wantEv = pref.ev !== undefined ? pref.ev : state.selectedRowKey;
+    let matchedRow = null;
+    if (wantEv) {
+      matchedRow = findRowByKeyOrEventId(wantEv);
+    }
+    if (!matchedRow) {
+      matchedRow =
+        state.alignedRows.find(function (r) {
+          return r.isFirstDiv;
+        }) ||
+        state.alignedRows.find(function (r) {
+          return r.kind !== "equal";
+        }) ||
+        state.alignedRows[0] ||
+        null;
+    }
+    state.selectedRowKey = matchedRow ? matchedRow.key : null;
+  }
+
+  function findRowByKeyOrEventId(id) {
+    if (!id) return null;
+    for (let i = 0; i < state.alignedRows.length; i++) {
+      const r = state.alignedRows[i];
+      if (r.key === id) return r;
+    }
+    for (let i = 0; i < state.alignedRows.length; i++) {
+      const r = state.alignedRows[i];
+      if (
+        (r.baseEv && r.baseEv.event_id === id) ||
+        (r.candEv && r.candEv.event_id === id)
+      ) {
+        return r;
+      }
+    }
+    return null;
+  }
+
+  function getSelectedRow() {
+    if (!state.selectedRowKey) return null;
+    for (let i = 0; i < state.alignedRows.length; i++) {
+      if (state.alignedRows[i].key === state.selectedRowKey) return state.alignedRows[i];
+    }
+    return null;
+  }
+
+  function getVisibleRows() {
+    if (state.filterMode === "diff") {
+      return state.alignedRows.filter(function (r) {
+        return r.kind !== "equal" || r.isFirstDiv || r.isEvidence;
+      });
+    }
+    return state.alignedRows;
+  }
+
+  /* --------------------------------------------------------------------------
+   * Network Layer (read-only localhost API)
+   * -------------------------------------------------------------------------- */
+
+  async function fetchJson(url, signal) {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+      signal: signal,
+    });
+    const text = await res.text();
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (_err) {
+        throw new Error("接口返回了无效 JSON（HTTP " + res.status + "）");
+      }
+    }
+    if (!res.ok) {
+      const detail = data && (data.error || data.message || data.detail);
+      throw new Error(
+        "HTTP " + res.status + " " + (res.statusText || "") + (detail ? " " + detail : "")
+      );
+    }
+    return data;
+  }
+
+  async function loadExperiments(opts) {
+    const options = opts || {};
+    if (state.listAbort) state.listAbort.abort();
+    const controller = new AbortController();
+    state.listAbort = controller;
+    state.listLoading = true;
+    state.listError = null;
+    renderDirectory();
+    renderStatusRegion();
+
+    try {
+      const data = await fetchJson("./api/experiments", controller.signal);
+      if (controller.signal.aborted) return;
+      const list = data && Array.isArray(data.experiments) ? data.experiments : [];
+      state.experiments = list;
+      state.listLoading = false;
+
+      if (!list.length) {
+        state.selectedExpId = null;
+        state.bundle = null;
+        state.bundleError = null;
+        state.tasksIndex = [];
+        state.alignedRows = [];
+        renderAll();
+        return;
+      }
+
+      const preferredExp = options.preferredExp || state.selectedExpId;
+      let target = list.find(function (item) {
+        return item && item.id === preferredExp;
+      });
+      if (!target) target = list[0];
+      await loadExperimentBundle(target.id, {
+        preferredTask: options.preferredTask,
+        preferredTrial: options.preferredTrial,
+        preferredEv: options.preferredEv,
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      state.listLoading = false;
+      state.listError = err && err.message ? err.message : String(err);
+      renderAll();
+    }
+  }
+
+  async function loadExperimentBundle(expId, opts) {
+    const options = opts || {};
+    if (state.bundleAbort) state.bundleAbort.abort();
+    const controller = new AbortController();
+    state.bundleAbort = controller;
+
+    state.selectedExpId = expId;
+    state.bundleLoading = true;
+    state.bundleError = null;
+    renderDirectory();
+    renderHeader();
+    renderStatusRegion();
+    if (!state.bundle || state.bundle.id !== expId) {
+      const body = document.getElementById("article-body");
+      if (body) {
+        clearNode(body);
+        body.appendChild(
+          el("p", { className: "loading-line" }, [
+            "正在读取实验 ",
+            el("code", { text: expId }),
+            "……",
+          ])
+        );
+      }
+    }
+
+    try {
+      const url = "./api/experiments/" + encodeURIComponent(expId);
+      const bundle = await fetchJson(url, controller.signal);
+      if (controller.signal.aborted) return;
+      if (!bundle || typeof bundle !== "object") {
+        throw new Error("实验 Bundle 为空或格式错误");
+      }
+      state.bundle = bundle;
+      state.bundleLoading = false;
+      state.tasksIndex = buildTrialIndex(bundle);
+      ensureValidSelection({
+        task: options.preferredTask,
+        trial: options.preferredTrial,
+        ev: options.preferredEv,
+      });
+      syncHash();
+      renderAll();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      state.bundleLoading = false;
+      state.bundle = null;
+      state.tasksIndex = [];
+      state.alignedRows = [];
+      state.bundleError = err && err.message ? err.message : String(err);
+      syncHash();
+      renderAll();
+    }
+  }
+
+  async function loadRawJsonl(expId, traceId, container) {
+    const cacheKey = expId + ":" + traceId;
+    const cached = state.rawCache.get(cacheKey);
+    if (cached && !cached.loading && cached.text !== null) {
+      renderRawJsonlContent(container, expId, traceId, cached.text, null);
+      return;
+    }
+    clearNode(container);
+    container.appendChild(el("p", { className: "muted-note", text: "正在读取原始 JSONL……" }));
+    state.rawCache.set(cacheKey, { loading: true, text: null, error: null });
+    try {
+      const url =
+        "./api/experiments/" +
+        encodeURIComponent(expId) +
+        "/raw/" +
+        encodeURIComponent(traceId);
+      const res = await fetch(url, { method: "GET", cache: "no-store" });
+      const text = await res.text();
+      if (!res.ok) {
+        const msg =
+          res.status === 404
+            ? "未找到该运行的原始 JSONL 文件（HTTP 404）。"
+            : "读取原始 JSONL 失败（HTTP " + res.status + " " + (res.statusText || "") + "）。";
+        state.rawCache.set(cacheKey, { loading: false, text: null, error: msg });
+        renderRawJsonlContent(container, expId, traceId, null, msg);
+        return;
+      }
+      const scrubbed = scrubRawJsonl(text);
+      state.rawCache.set(cacheKey, { loading: false, text: scrubbed, error: null });
+      renderRawJsonlContent(container, expId, traceId, scrubbed, null);
+    } catch (err) {
+      const msg = "读取失败 " + (err && err.message ? err.message : String(err));
+      state.rawCache.set(cacheKey, { loading: false, text: null, error: msg });
+      renderRawJsonlContent(container, expId, traceId, null, msg);
+    }
+  }
+
+  function scrubRawJsonl(rawText) {
+    const lines = String(rawText || "").split(/\r?\n/);
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.trim()) continue;
+      try {
+        const obj = JSON.parse(line);
+        out.push(JSON.stringify(scrubForDisplay(obj)));
+      } catch (_err) {
+        out.push(scrubText(line));
+      }
+    }
+    return out.join("\n");
+  }
+
+  function downloadTextFile(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType || "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = sanitizeFilename(filename);
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 1500);
+  }
+
+  /* --------------------------------------------------------------------------
+   * Renderers
+   * -------------------------------------------------------------------------- */
+
+  function renderAll() {
+    renderDirectory();
+    renderHeader();
+    renderStatusRegion();
+    renderBody();
+    renderSidenotes();
+  }
+
+  function renderStatusRegion() {
+    const region = document.getElementById("status-region");
+    if (!region) return;
+    clearNode(region);
+    if (state.listLoading) {
+      region.appendChild(el("p", { className: "muted-note", text: "正在刷新实验目录……" }));
+    } else if (state.listError) {
+      region.appendChild(
+        el("div", { className: "note-strip is-bad" }, [
+          "无法读取实验列表 ",
+          state.listError,
+          " ",
+          el("button", {
+            type: "button",
+            className: "text-btn",
+            text: "重试",
+            on: {
+              click: function () {
+                loadExperiments();
+              },
+            },
+          }),
+        ])
+      );
+    } else if (state.bundleError) {
+      region.appendChild(
+        el("div", { className: "note-strip is-bad" }, [
+          "无法读取实验 ",
+          el("code", { text: state.selectedExpId || "" }),
+          " ",
+          state.bundleError,
+          " ",
+          el("button", {
+            type: "button",
+            className: "text-btn",
+            text: "重试",
+            on: {
+              click: function () {
+                if (state.selectedExpId) loadExperimentBundle(state.selectedExpId);
+                else loadExperiments();
+              },
+            },
+          }),
+        ])
+      );
+    }
+  }
+
+  function renderHeader() {
+    const titleEl = document.getElementById("page-title");
+    const metaEl = document.getElementById("page-meta");
+    if (!titleEl || !metaEl) return;
+
+    if (state.bundle) {
+      const b = state.bundle;
+      const comp = computeCompleteness(b);
+      const prov = b.provenance || {};
+      const gate = b.metrics && b.metrics.gate;
+      const gateText =
+        gate && typeof gate.passed === "boolean"
+          ? gate.passed
+            ? comp.complete
+              ? "门禁通过"
+              : "门禁通过（矩阵不完整）"
+            : "门禁未通过"
+          : "门禁未判定";
+      const countText =
+        comp.expectedCount !== null
+          ? comp.runCount + "/" + comp.expectedCount
+          : String(comp.runCount);
+      const statusText = EXP_STATUS_LABEL[b.status] || b.status || "未知状态";
+      const heading = b.title || b.id || "未命名实验";
+      titleEl.textContent = heading;
+      document.title = heading + " · trace-attribution";
+      metaEl.textContent = [
+        "ID " + (b.id || "—"),
+        "创建于 " + formatUtc(b.created_at),
+        "状态 " + statusText,
+        "模型 " + (prov.model || "未记录"),
+        "运行 " +
+          countText +
+          (comp.complete
+            ? "（完整）"
+            : comp.singleSidedTrialCount > 0
+              ? "（不完整，含单侧试验）"
+              : "（不完整）"),
+        gateText,
+      ].join(" · ");
+      return;
+    }
+
+    titleEl.textContent = "轨迹归因实验笔记";
+    document.title = "轨迹归因实验笔记 · trace-attribution";
+    if (state.listLoading || state.bundleLoading) {
+      metaEl.textContent = "正在读取本地实验档案…";
+    } else if (state.listError || state.bundleError) {
+      metaEl.textContent = "数据读取失败，请检查本地只读服务后重试";
+    } else if (!state.experiments.length) {
+      metaEl.textContent = "当前目录暂无实验记录";
+    } else {
+      metaEl.textContent = "请从左侧目录选择实验记录";
+    }
+  }
+
+  function renderDirectory() {
+    const expListEl = document.getElementById("experiment-list");
+    const taskSecEl = document.getElementById("task-dir-section");
+    const taskListEl = document.getElementById("task-nav-list");
+    if (!expListEl || !taskSecEl || !taskListEl) return;
+
+    clearNode(expListEl);
+    if (state.listLoading && !state.experiments.length) {
+      expListEl.appendChild(el("p", { className: "muted-note", text: "正在读取实验列表……" }));
+    } else if (state.listError && !state.experiments.length) {
+      expListEl.appendChild(el("p", { className: "muted-note ink-bad", text: "列表加载失败" }));
+    } else if (!state.experiments.length) {
+      expListEl.appendChild(el("p", { className: "muted-note", text: "暂无实验记录。" }));
+    } else {
+      for (let i = 0; i < state.experiments.length; i++) {
+        const item = state.experiments[i];
+        const isActive = item.id === state.selectedExpId;
+        const countLabel =
+          typeof item.expected_run_count === "number"
+            ? (item.run_count || 0) + "/" + item.expected_run_count
+            : String(item.run_count || 0);
+        const passLabel =
+          typeof item.pass_count === "number" ? "通过 " + item.pass_count : "";
+        const gateLabel =
+          item.gate_passed === true
+            ? "门禁过"
+            : item.gate_passed === false
+              ? "门禁拦"
+              : "未判定";
+        const gateCls =
+          item.gate_passed === true
+            ? "ink-ok"
+            : item.gate_passed === false
+              ? "ink-bad"
+              : "ink-muted";
+        const href = buildHashHref({ exp: item.id, task: "", trial: null, ev: "" });
+        const link = el("a", {
+          className: "dir-entry-title",
+          text: item.title || item.id,
+          attrs: {
+            href: href,
+            "aria-current": isActive ? "page" : false,
+          },
+          on: {
+            click: function (e) {
+              e.preventDefault();
+              loadExperimentBundle(item.id);
+              collapseMobileDrawers();
+            },
+          },
+        });
+        const metaLine = el("span", { className: "dir-entry-meta" }, [
+          formatShortDate(item.created_at),
+          " · ",
+          EXP_STATUS_LABEL[item.status] || item.status || "?",
+          " · ",
+          countLabel,
+          passLabel ? " · " + passLabel : "",
+          " · ",
+          el("span", { className: gateCls, text: gateLabel }),
+          item.model ? el("span", { text: " · " + item.model }) : null,
+          item.error ? el("span", { className: "ink-bad", text: " · " + scrubText(item.error) }) : null,
+        ]);
+        expListEl.appendChild(
+          el("div", { className: "dir-entry" + (isActive ? " is-active" : "") }, [
+            link,
+            metaLine,
+          ])
+        );
+      }
+    }
+
+    clearNode(taskListEl);
+    if (!state.bundle || !state.tasksIndex.length) {
+      taskSecEl.hidden = true;
+      return;
+    }
+    taskSecEl.hidden = false;
+    const activeTrial = getActiveTrial();
+    for (let i = 0; i < state.tasksIndex.length; i++) {
+      const task = state.tasksIndex[i];
+      const mc = task.metricsComparison;
+      const cmpMeta = classifyTaskComparison(mc, task);
+      const statusTag = cmpMeta.shortLabel;
+      const statusCls = cmpMeta.cls;
+
+      const head = el("div", { className: "dir-task-head" }, [
+        el("code", { text: task.task_id }),
+        statusTag ? el("span", { className: "ink-tag " + statusCls, text: " · " + statusTag }) : null,
+      ]);
+
+      const trialsRow = el("div", { className: "dir-task-trials" });
+      for (let j = 0; j < task.trials.length; j++) {
+        const tr = task.trials[j];
+        const isCurrent =
+          activeTrial &&
+          activeTrial.task_id === tr.task_id &&
+          activeTrial.trial_index === tr.trial_index;
+        const bSt = evaluateTraceStatus(tr.baseline);
+        const cSt = evaluateTraceStatus(tr.candidate);
+        const href = buildHashHref({
+          task: tr.task_id,
+          trial: tr.trial_index,
+          ev: "",
+        });
+        trialsRow.appendChild(
+          el("a", {
+            className: "dir-trial-link" + (isCurrent ? " is-active" : ""),
+            text: "t" + tr.trial_index + " [" + bSt.symbol + "→" + cSt.symbol + "]",
+            title:
+              tr.task_id +
+              " trial " +
+              tr.trial_index +
+              " 基线 " +
+              bSt.text +
+              " → 候选 " +
+              cSt.text,
+            attrs: {
+              href: href,
+              "aria-current": isCurrent ? "true" : false,
+            },
+            on: {
+              click: function (e) {
+                e.preventDefault();
+                selectTaskTrial(tr.task_id, tr.trial_index, true);
+                collapseMobileDrawers();
+              },
+            },
+          })
+        );
+      }
+      taskListEl.appendChild(el("div", { className: "dir-task-group" }, [head, trialsRow]));
+    }
+  }
+
+  function renderBody() {
+    const body = document.getElementById("article-body");
+    if (!body) return;
+    clearNode(body);
+
+    if (state.listLoading && !state.experiments.length) {
+      body.appendChild(
+        el("p", { className: "loading-line" }, [
+          "正在读取 ",
+          el("code", { text: "GET /api/experiments" }),
+          "……",
+        ])
+      );
+      return;
+    }
+
+    if (state.listError && !state.experiments.length) {
+      body.appendChild(
+        el("section", { className: "nb-section" }, [
+          el("h2", { className: "section-heading", text: "无法连接实验接口" }),
+          el("p", {
+            className: "prose",
+            text: "未能读取 GET /api/experiments，请确认本地只读服务已启动。",
+          }),
+          el("pre", { text: state.listError }),
+          el("p", { className: "prose" }, [
+            el("button", {
+              type: "button",
+              className: "text-btn",
+              text: "重新请求实验列表",
+              on: {
+                click: function () {
+                  loadExperiments();
+                },
+              },
+            }),
+          ]),
+        ])
+      );
+      return;
+    }
+
+    if (!state.experiments.length) {
+      body.appendChild(
+        el("section", { className: "nb-section" }, [
+          el("h2", { className: "section-heading", text: "暂无实验记录" }),
+          el("p", {
+            className: "prose",
+            text: "当前目录暂无实验记录，生成 out/live/<id>/ 后点击刷新即可查看。",
+          }),
+          el("pre", {
+            text: "python -m trace_attribution.cli serve --data-dir out/live --host 127.0.0.1 --port 8765",
+          }),
+          el("p", { className: "prose" }, [
+            el("button", {
+              type: "button",
+              className: "text-btn",
+              text: "刷新目录",
+              on: {
+                click: function () {
+                  loadExperiments();
+                },
+              },
+            }),
+          ]),
+        ])
+      );
+      return;
+    }
+
+    if (state.bundleLoading && !state.bundle) {
+      body.appendChild(
+        el("p", { className: "loading-line" }, [
+          "正在读取 ",
+          el("code", { text: "GET /api/experiments/" + (state.selectedExpId || "") }),
+          "……",
+        ])
+      );
+      return;
+    }
+
+    if (state.bundleError || !state.bundle) {
+      body.appendChild(
+        el("section", { className: "nb-section" }, [
+          el("h2", { className: "section-heading", text: "实验数据加载失败" }),
+          el("p", {
+            className: "prose",
+            text: "读取当前实验 Bundle 失败。",
+          }),
+          el("pre", { text: state.bundleError || "未知错误" }),
+        ])
+      );
+      return;
+    }
+
+    const b = state.bundle;
+    body.appendChild(renderOverviewSection(b));
+    body.appendChild(renderMetricsSection(b));
+    body.appendChild(renderPairedTraceSection(b));
+    body.appendChild(renderAssertionsSection(b));
+    body.appendChild(renderAttributionSection(b));
+    body.appendChild(renderManifestSection(b));
+    body.appendChild(renderRawSection(b));
+  }
+
+  function renderOverviewSection(b) {
+    const prov = b.provenance || {};
+    const cfg = b.config || {};
+    const comp = computeCompleteness(b);
+    const lf = b.langfuse || {};
+    const warnings = Array.isArray(b.warnings) ? b.warnings : [];
+
+    const sec = el("section", { id: "sec-overview", className: "nb-section" }, [
+      el("h2", { className: "section-heading", text: "运行来源与完整性" }),
+    ]);
+
+    if (!comp.complete || comp.missingRuns.length > 0 || comp.singleSidedTrialCount > 0) {
+      const box = el("div", { className: "note-strip is-warn" }, [
+        el("strong", { text: "运行矩阵不完整" }),
+        " 当前记录 ",
+        el("code", { text: String(comp.runCount) }),
+        comp.expectedCount !== null ? " / 预期 " + comp.expectedCount + " 次运行" : " 次运行",
+        comp.singleSidedTrialCount > 0
+          ? "，含 " + comp.singleSidedTrialCount + " 组单侧未配对试验"
+          : "",
+        comp.missingRuns.length ? "，缺失 " + comp.missingRuns.length + " 项" : "",
+        "。",
+      ]);
+      if (comp.missingRuns.length) {
+        const list = el("ul", { className: "plain-list" });
+        for (let i = 0; i < comp.missingRuns.length; i++) {
+          list.appendChild(el("li", { text: formatMissingRun(comp.missingRuns[i]) }));
+        }
+        box.appendChild(list);
+      }
+      sec.appendChild(box);
+    }
+
+    if (comp.hasInfraErrors) {
+      sec.appendChild(
+        el("div", { className: "note-strip is-infra" }, [
+          el("strong", { text: "存在运行时错误" }),
+          " ",
+          String(comp.infraErrorCount),
+          " 次运行记录了 ",
+          el("code", { text: "error" }),
+          " 字段。",
+        ])
+      );
+    }
+
+    if (comp.contradictedCount > 0) {
+      sec.appendChild(
+        el("div", { className: "note-strip is-bad" }, [
+          el("strong", { text: "存在状态冲突" }),
+          " ",
+          String(comp.contradictedCount),
+          " 次运行的原始 ",
+          el("code", { text: "passed" }),
+          " 与 ",
+          el("code", { text: "error" }),
+          " 或 grader 断言冲突，界面按失败判定并保留原始字段。",
+        ])
+      );
+    }
+
+    const lfText =
+      typeof lf.uploaded_count === "number" ||
+      typeof lf.failed_count === "number" ||
+      typeof lf.pending_count === "number"
+        ? "已上传 " +
+          (lf.uploaded_count || 0) +
+          " 条 / 失败 " +
+          (lf.failed_count || 0) +
+          " 条" +
+          (typeof lf.pending_count === "number" ? " / 未上传或未记录 " + lf.pending_count + " 条" : "")
+        : "无汇总信息";
+
+    const ledger = el("dl", { className: "kv-ledger" }, [
+      el("dt", { text: "运行类型" }),
+      el("dd", { text: prov.kind || "未记录" }),
+      el("dt", { text: "Harness" }),
+      el("dd", {}, [
+        prov.harness || "未记录",
+        prov.harness_version ? el("span", { className: "ink-muted", text: " (" + prov.harness_version + ")" }) : null,
+      ]),
+      el("dt", { text: "精确模型路由" }),
+      el("dd", {}, [
+        el("code", { text: prov.model || "未记录" }),
+        prov.provider ? el("span", { className: "ink-muted", text: " · " + prov.provider }) : null,
+      ]),
+      el("dt", { text: "执行环境" }),
+      el("dd", { text: prov.environment_kind || "未记录" }),
+      el("dt", { text: "版本对比" }),
+      el("dd", {}, [
+        el("code", { text: cfg.baseline_version || "未记录" }),
+        " → ",
+        el("code", { text: cfg.candidate_version || "未记录" }),
+        typeof cfg.trials === "number" ? " · 每任务 " + cfg.trials + " 次试验" : "",
+      ]),
+      el("dt", { text: "运行数 / 完整性" }),
+      el("dd", {}, [
+        el("code", {
+          text:
+            comp.expectedCount !== null
+              ? comp.runCount + " / " + comp.expectedCount
+              : String(comp.runCount),
+        }),
+        " · ",
+        el("span", {
+          className: comp.complete ? "ink-ok" : "ink-warn",
+          text: comp.complete ? "矩阵完整" : "矩阵不完整",
+        }),
+        comp.singleSidedTrialCount > 0
+          ? el("span", {
+              className: "ink-warn",
+              text: " · 单侧未配对 " + comp.singleSidedTrialCount + " 组",
+            })
+          : comp.pairedTrialCount > 0
+            ? el("span", {
+                className: "ink-muted",
+                text: " · 已配对 " + comp.pairedTrialCount + " 组",
+              })
+            : null,
+      ]),
+      el("dt", { text: "Langfuse 同步" }),
+      el("dd", {}, [
+        el("span", {
+          className: (lf.failed_count || 0) > 0 ? "ink-warn" : "ink-muted",
+          text: lfText,
+        }),
+      ]),
+      el("dt", { text: "Schema / 状态" }),
+      el("dd", {}, [
+        el("code", { text: "v" + (b.schema_version !== undefined ? b.schema_version : "?") }),
+        " · ",
+        EXP_STATUS_LABEL[b.status] || b.status || "未知",
+        " · ",
+        el("span", { className: "mono", text: formatUtc(b.created_at) }),
+      ]),
+    ]);
+    sec.appendChild(ledger);
+
+    if (warnings.length) {
+      const warnWrap = el("div", { className: "note-strip is-warn" }, [
+        el("strong", { text: "实验警告（" + warnings.length + "）" }),
+      ]);
+      const ul = el("ul", { className: "plain-list" });
+      for (let i = 0; i < warnings.length; i++) {
+        ul.appendChild(
+          el("li", {
+            text: typeof warnings[i] === "string" ? warnings[i] : safeJsonString(warnings[i], 0),
+          })
+        );
+      }
+      warnWrap.appendChild(ul);
+      sec.appendChild(warnWrap);
+    }
+
+    return sec;
+  }
+
+  function renderMetricsSection(b) {
+    const metrics = b.metrics || {};
+    const gate = metrics.gate || null;
+    const comp = computeCompleteness(b);
+    const taskComparisons = Array.isArray(metrics.comparisons) ? metrics.comparisons : [];
+    const baseMetricsByTask = new Map();
+    const candMetricsByTask = new Map();
+    if (Array.isArray(metrics.baseline)) {
+      metrics.baseline.forEach(function (m) {
+        if (m && m.task_id) baseMetricsByTask.set(m.task_id, m);
+      });
+    }
+    if (Array.isArray(metrics.candidate)) {
+      metrics.candidate.forEach(function (m) {
+        if (m && m.task_id) candMetricsByTask.set(m.task_id, m);
+      });
+    }
+    const taskMetaById = new Map();
+    if (Array.isArray(b.tasks)) {
+      b.tasks.forEach(function (t) {
+        if (t && t.id) taskMetaById.set(t.id, t);
+      });
+    }
+
+    const sec = el("section", { id: "sec-metrics", className: "nb-section" }, [
+      el("h2", { className: "section-heading", text: "任务通过率与回归门禁" }),
+    ]);
+
+    if (!gate) {
+      sec.appendChild(
+        el("div", { className: "note-strip is-warn", text: "未提供 regression gate 判定结果。" })
+      );
+    } else {
+      const gateStripClass = gate.passed && comp.complete ? "is-ok" : "is-bad";
+      const gateHeadline = gate.passed
+        ? comp.complete
+          ? "门禁通过（gate.passed = true）"
+          : "门禁字段为通过，但运行矩阵不完整"
+        : "门禁未通过（gate.passed = false）";
+      const gateBox = el("div", { className: "note-strip " + gateStripClass }, [
+        el("strong", { text: gateHeadline }),
+      ]);
+      const summaryParts = [];
+      if (comp.singleSidedTrialCount > 0) {
+        summaryParts.push("单侧未配对 " + comp.singleSidedTrialCount + " 组");
+      }
+      if (Array.isArray(gate.improved_tasks) && gate.improved_tasks.length) {
+        summaryParts.push("提升 " + gate.improved_tasks.join(", "));
+      }
+      if (Array.isArray(gate.regressed_promoted_tasks) && gate.regressed_promoted_tasks.length) {
+        summaryParts.push("回归任务失败 " + gate.regressed_promoted_tasks.join(", "));
+      }
+      if (Array.isArray(gate.other_regressed_tasks) && gate.other_regressed_tasks.length) {
+        summaryParts.push("其他回归任务 " + gate.other_regressed_tasks.join(", "));
+      }
+      if (Array.isArray(gate.flaky_tasks) && gate.flaky_tasks.length) {
+        summaryParts.push("波动任务 " + gate.flaky_tasks.join(", "));
+      }
+      if (summaryParts.length) {
+        gateBox.appendChild(el("div", { className: "muted-note", text: summaryParts.join(" · ") }));
+      }
+      if (Array.isArray(gate.reasons) && gate.reasons.length) {
+        const ul = el("ul", { className: "plain-list" });
+        for (let i = 0; i < gate.reasons.length; i++) {
+          ul.appendChild(el("li", { text: String(gate.reasons[i]) }));
+        }
+        gateBox.appendChild(ul);
+      }
+      sec.appendChild(gateBox);
+    }
+
+    const allTaskIds = [];
+    const seen = new Set();
+    taskComparisons.forEach(function (mc) {
+      if (mc && mc.task_id && !seen.has(mc.task_id)) {
+        seen.add(mc.task_id);
+        allTaskIds.push(mc.task_id);
+      }
+    });
+    state.tasksIndex.forEach(function (t) {
+      if (!seen.has(t.task_id)) {
+        seen.add(t.task_id);
+        allTaskIds.push(t.task_id);
+      }
+    });
+
+    if (!allTaskIds.length) {
+      sec.appendChild(el("p", { className: "muted-note", text: "暂无任务指标数据。" }));
+    } else {
+      const compById = new Map();
+      taskComparisons.forEach(function (mc) {
+        if (mc && mc.task_id) compById.set(mc.task_id, mc);
+      });
+      const taskEntryById = new Map();
+      state.tasksIndex.forEach(function (t) {
+        taskEntryById.set(t.task_id, t);
+      });
+
+      const table = el("table", { className: "ledger-table" }, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "任务" }),
+            el("th", { text: "分集" }),
+            el("th", { text: "基线 通过/k" }),
+            el("th", { text: "基线 pass^k" }),
+            el("th", { text: "候选 通过/k" }),
+            el("th", { text: "候选 pass^k" }),
+            el("th", { text: "状态与说明" }),
+          ]),
+        ]),
+      ]);
+      const tbody = el("tbody");
+
+      for (let i = 0; i < allTaskIds.length; i++) {
+        const taskId = allTaskIds[i];
+        const mc = compById.get(taskId) || null;
+        const tEntry = taskEntryById.get(taskId) || null;
+        const cmpMeta = classifyTaskComparison(mc, tEntry);
+        const bm = (mc && mc.baseline) || baseMetricsByTask.get(taskId) || null;
+        const cm = (mc && mc.candidate) || candMetricsByTask.get(taskId) || null;
+        const tMeta = taskMetaById.get(taskId) || null;
+        const isCurrent = state.selectedTaskId === taskId;
+        let baseHasConflict = false;
+        let candHasConflict = false;
+        if (tEntry && Array.isArray(tEntry.trials)) {
+          for (let j = 0; j < tEntry.trials.length; j++) {
+            const trItem = tEntry.trials[j];
+            if (trItem.baseline && evaluateTraceStatus(trItem.baseline).isContradicted) {
+              baseHasConflict = true;
+            }
+            if (trItem.candidate && evaluateTraceStatus(trItem.candidate).isContradicted) {
+              candHasConflict = true;
+            }
+          }
+        }
+
+        const noteText = cmpMeta.singleSided
+          ? mc && mc.note
+            ? "单侧未配对（" + mc.note + "）"
+            : "单侧未配对"
+          : mc && mc.note
+            ? mc.note
+            : "";
+
+        const tr = el("tr", {
+          className: "is-clickable" + (isCurrent ? " is-selected" : ""),
+          on: {
+            click: function (e) {
+              if (e.target && e.target.closest("a, button")) return;
+              selectTaskTrial(taskId, null, true);
+            },
+          },
+        }, [
+          el("td", {}, [
+            el("a", {
+              text: taskId,
+              attrs: {
+                href: buildHashHref({ task: taskId, trial: null, ev: "" }),
+              },
+              on: {
+                click: function (e) {
+                  e.preventDefault();
+                  selectTaskTrial(taskId, null, true);
+                },
+              },
+            }),
+            tMeta && tMeta.title
+              ? el("div", { className: "muted-note", text: tMeta.title })
+              : null,
+            mc && mc.is_promoted_regression
+              ? el("div", { className: "ink-tag ink-warn", text: "[回归集任务]" })
+              : null,
+          ]),
+          el("td", {
+            className: "num",
+            text: tMeta && tMeta.split ? tMeta.split : "—",
+          }),
+          el("td", { className: "num" }, [
+            bm
+              ? bm.pass_count +
+                "/" +
+                bm.k +
+                " (" +
+                (bm.pass_rate * 100).toFixed(0) +
+                "%)"
+              : el("span", { className: "ink-warn", text: "缺失" }),
+            baseHasConflict
+              ? el("div", { className: "ink-tag ink-bad", text: "原标冲突" })
+              : null,
+          ]),
+          el("td", { className: "num" }, [
+            bm
+              ? el("span", {
+                  className: bm.pass_pow_k ? "ink-ok" : "ink-bad",
+                  text: (bm.pass_pow_k ? "✓ 是" : "✗ 否") + (bm.is_flaky ? " (flaky)" : ""),
+                })
+              : "—",
+          ]),
+          el("td", { className: "num" }, [
+            cm
+              ? cm.pass_count +
+                "/" +
+                cm.k +
+                " (" +
+                (cm.pass_rate * 100).toFixed(0) +
+                "%)"
+              : el("span", { className: "ink-warn", text: "缺失" }),
+            candHasConflict
+              ? el("div", { className: "ink-tag ink-bad", text: "原标冲突" })
+              : null,
+          ]),
+          el("td", { className: "num" }, [
+            cm
+              ? el("span", {
+                  className: cm.pass_pow_k ? "ink-ok" : "ink-bad",
+                  text: (cm.pass_pow_k ? "✓ 是" : "✗ 否") + (cm.is_flaky ? " (flaky)" : ""),
+                })
+              : "—",
+          ]),
+          el("td", {}, [
+            el("span", {
+              className: "ink-tag " + cmpMeta.cls,
+              text: cmpMeta.label,
+            }),
+            !cmpMeta.singleSided && cmpMeta.partialSingleSided
+              ? el("div", {
+                  className: "ink-tag ink-warn",
+                  text:
+                    cmpMeta.singleSidedTrialCount > 0
+                      ? "含 " + cmpMeta.singleSidedTrialCount + " 组单侧试验"
+                      : "基线与候选 k 不一致",
+                })
+              : null,
+            noteText
+              ? el("div", { className: "muted-note", text: noteText })
+              : null,
+          ]),
+        ]);
+        tbody.appendChild(tr);
+      }
+
+      table.appendChild(tbody);
+      sec.appendChild(el("div", { className: "table-wrap" }, [table]));
+    }
+
+    // Promotions eligibility / records
+    const promotions = Array.isArray(b.promotions) ? b.promotions : [];
+    sec.appendChild(el("h3", { className: "sub-heading", text: "回归样本晋升评估" }));
+    if (!promotions.length) {
+      sec.appendChild(
+        el("p", {
+          className: "muted-note",
+          text: "当前实验未记录晋升样本（promotions 为空）。",
+        })
+      );
+    } else {
+      const pList = el("ul", { className: "plain-list" });
+      for (let i = 0; i < promotions.length; i++) {
+        const p = promotions[i] || {};
+        const taskId = p.task_id || (p.case && p.case.task_id) || "未指定任务";
+        const codes = Array.isArray(p.reason_codes) ? p.reason_codes : [];
+        const reasons = Array.isArray(p.reasons) ? p.reasons : [];
+        const promoStatus = p.promoted
+          ? { text: "已晋升", cls: "ink-ok" }
+          : p.eligible === true
+            ? { text: "符合晋升条件（未写入）", cls: "ink-warn" }
+            : { text: p.status === "blocked" ? "被阻止/不符合" : "未晋升", cls: "ink-muted" };
+        const item = el("li", {}, [
+          el("code", { text: taskId }),
+          " · ",
+          el("span", {
+            className: promoStatus.cls,
+            text: promoStatus.text,
+          }),
+          " · 因果状态 ",
+          el("code", { text: p.causal_status || "unverified" }),
+          p.attribution_category
+            ? el("span", {
+                className: "ink-muted",
+                text:
+                  " · " +
+                  p.attribution_category +
+                  (typeof p.attribution_confidence === "number"
+                    ? " (" + p.attribution_confidence.toFixed(2) + " rule)"
+                    : ""),
+              })
+            : null,
+          p.digest ? el("span", { className: "ink-muted", text: " · " + p.digest.slice(0, 18) + "…" }) : null,
+        ]);
+        if (codes.length) {
+          item.appendChild(
+            el("div", {
+              className: "muted-note",
+              text: codes
+                .map(function (c) {
+                  return c + (REASON_CODE_LABEL[c] ? "（" + REASON_CODE_LABEL[c] + "）" : "");
+                })
+                .join(" · "),
+            })
+          );
+        }
+        if (reasons.length) {
+          item.appendChild(
+            el("div", { className: "muted-note", text: reasons.join(" · ") })
+          );
+        }
+        pList.appendChild(item);
+      }
+      sec.appendChild(pList);
+    }
+
+    return sec;
+  }
+
+  function renderAlignmentSvg(rows, fd) {
+    const count = rows.length;
+    if (!count) return null;
+    const padX = 28;
+    const width = 760;
+    const height = 112;
+    const plotW = width - padX * 2;
+    const stepW = Math.max(8, Math.min(34, plotW / Math.max(count, 1)));
+    const actualW = stepW * count;
+    const startX = Math.max(padX, (width - actualW) / 2);
+    const baseY = 34;
+    const candY = 74;
+
+    const svg = svgEl("svg", {
+      viewBox: "0 0 " + width + " " + height,
+      role: "img",
+      "aria-label": "基线与候选事件对齐草图，共 " + count + " 个对齐步骤",
+    });
+
+    svg.appendChild(
+      svgEl("text", {
+        x: 6,
+        y: baseY + 4,
+        fill: "#58554e",
+        "font-family": "IBM Plex Mono, Consolas, monospace",
+        "font-size": 10,
+      }, ["B"])
+    );
+    svg.appendChild(
+      svgEl("text", {
+        x: 6,
+        y: candY + 4,
+        fill: "#58554e",
+        "font-family": "IBM Plex Mono, Consolas, monospace",
+        "font-size": 10,
+      }, ["C"])
+    );
+
+    // Baseline horizontal ink line
+    svg.appendChild(
+      svgEl("line", {
+        x1: startX,
+        y1: baseY,
+        x2: startX + actualW,
+        y2: baseY,
+        stroke: "#bdb6a8",
+        "stroke-width": 1,
+      })
+    );
+    svg.appendChild(
+      svgEl("line", {
+        x1: startX,
+        y1: candY,
+        x2: startX + actualW,
+        y2: candY,
+        stroke: "#bdb6a8",
+        "stroke-width": 1,
+      })
+    );
+
+    let eq = 0;
+    let chg = 0;
+    let add = 0;
+    let rem = 0;
+
+    for (let i = 0; i < count; i++) {
+      const r = rows[i];
+      const cx = startX + i * stepW + stepW / 2;
+      if (r.kind === "equal") eq++;
+      else if (r.kind === "changed") chg++;
+      else if (r.kind === "added" || r.kind === "cand_only") add++;
+      else if (r.kind === "removed" || r.kind === "base_only") rem++;
+
+      const isSelected = r.key === state.selectedRowKey;
+
+      if (r.isFirstDiv) {
+        svg.appendChild(
+          svgEl("rect", {
+            x: cx - Math.max(5, stepW * 0.42),
+            y: 14,
+            width: Math.max(10, stepW * 0.84),
+            height: 78,
+            fill: "#fbf0cf",
+            stroke: "#9c6500",
+            "stroke-width": 1.2,
+          })
+        );
+        svg.appendChild(
+          svgEl("text", {
+            x: cx,
+            y: 10,
+            "text-anchor": "middle",
+            fill: "#7f4900",
+            "font-family": "IBM Plex Mono, Consolas, monospace",
+            "font-size": 9,
+          }, ["首个分歧"])
+        );
+      }
+
+      if (r.baseEv && r.candEv) {
+        svg.appendChild(
+          svgEl("line", {
+            x1: cx,
+            y1: baseY,
+            x2: cx,
+            y2: candY,
+            stroke: r.kind === "changed" ? "#9c6500" : "#1a1917",
+            "stroke-width": r.kind === "changed" ? 1.5 : 0.9,
+            "stroke-dasharray": r.kind === "changed" ? "2,2" : "",
+          })
+        );
+      }
+
+      const clickHandler = function () {
+        selectEventRow(r.key, true);
+      };
+
+      if (r.baseEv) {
+        const bNode = svgEl("circle", {
+          cx: cx,
+          cy: baseY,
+          r: isSelected ? 5 : 3.6,
+          fill: r.kind === "removed" ? "#9e241b" : r.kind === "changed" ? "#9c6500" : "#1a1917",
+          stroke: isSelected ? "#0044cc" : "#fffef8",
+          "stroke-width": isSelected ? 1.8 : 0.8,
+          style: "cursor:pointer",
+        }, [svgEl("title", {}, ["#" + r.step + " B[" + r.bi + "] " + r.baseEv.source + ":" + r.baseEv.type])]);
+        bNode.addEventListener("click", clickHandler);
+        svg.appendChild(bNode);
+      }
+
+      if (r.candEv) {
+        const cNode = svgEl("circle", {
+          cx: cx,
+          cy: candY,
+          r: isSelected ? 5 : 3.6,
+          fill: r.kind === "added" ? "#1f5c35" : r.kind === "changed" ? "#9c6500" : "#1a1917",
+          stroke: isSelected ? "#0044cc" : "#fffef8",
+          "stroke-width": isSelected ? 1.8 : 0.8,
+          style: "cursor:pointer",
+        }, [svgEl("title", {}, ["#" + r.step + " C[" + r.ci + "] " + r.candEv.source + ":" + r.candEv.type])]);
+        cNode.addEventListener("click", clickHandler);
+        svg.appendChild(cNode);
+      }
+
+      if (r.isEvidence) {
+        svg.appendChild(
+          svgEl("text", {
+            x: cx,
+            y: 99,
+            "text-anchor": "middle",
+            fill: "#0044cc",
+            "font-family": "IBM Plex Mono, Consolas, monospace",
+            "font-size": 9,
+          }, ["证"])
+        );
+      }
+    }
+
+    const captionParts = [
+      "对齐草图（点击节点跳转）",
+      "一致 " + eq,
+      "变更 " + chg,
+      "新增 " + add,
+      "缺失 " + rem,
+    ];
+    if (fd && fd.kind === "final_state") captionParts.push("· 事件序列一致，分歧在终态 final_state");
+
+    return el("figure", { className: "alignment-figure" }, [
+      svg,
+      el("figcaption", { className: "alignment-figcaption", text: captionParts.join(" · ") }),
+    ]);
+  }
+
+  function renderTraceSideMeta(label, trace) {
+    const col = el("div", { className: "pair-col" }, [
+      el("h4", { className: "pair-col-title", text: label }),
+    ]);
+    if (!trace) {
+      col.appendChild(el("p", { className: "muted-note ink-bad", text: "未记录该侧运行轨迹。" }));
+      return col;
+    }
+    const md = trace.metadata || {};
+    const status = evaluateTraceStatus(trace);
+    const lf = md.langfuse || null;
+    const lfUrl = lf && lf.url ? safeHref(lf.url) : null;
+    const totalUsage = sumTraceUsage(trace);
+
+    const dl = el("dl", { className: "kv-ledger" }, [
+      el("dt", { text: "结果" }),
+      el("dd", {}, [
+        el("span", { className: "ink-tag " + status.cls, text: status.text }),
+        el("div", {
+          className: "mono " + (status.isContradicted ? "ink-bad" : "ink-muted"),
+          text: formatRawFlagSummary(status),
+        }),
+        status.contradictions.length
+          ? el("div", {
+              className: "ink-bad mono",
+              text: "冲突 " + status.contradictions.join(" · "),
+            })
+          : null,
+        trace.error ? el("div", { className: "ink-bad mono", text: "error " + scrubText(trace.error) }) : null,
+      ]),
+      el("dt", { text: "版本 / Trace ID" }),
+      el("dd", {}, [
+        el("code", { text: trace.agent_version || "—" }),
+        " · ",
+        el("code", { text: trace.trace_id || "（无 ID）" }),
+      ]),
+      el("dt", { text: "Session / 耗时" }),
+      el("dd", {}, [
+        el("code", { text: trace.session_id || "无" }),
+        " · ",
+        el("span", { className: "mono", text: formatDuration(md.duration_ms) }),
+      ]),
+      el("dt", { text: "Token Usage" }),
+      el("dd", { className: "mono", text: formatUsage(totalUsage) }),
+      el("dt", { text: "Langfuse" }),
+      el("dd", {}, [
+        lfUrl
+          ? el("a", {
+              text: "查看云端轨迹 (" + (lf.trace_id || "trace") + ")",
+              attrs: { href: lfUrl, target: "_blank", rel: "noopener noreferrer" },
+            })
+          : lf && lf.error
+            ? el("span", { className: "ink-bad", text: "上传失败 " + scrubText(lf.error) })
+            : lf && lf.uploaded === false
+              ? el("span", { className: "ink-muted", text: "未上传" })
+              : lf && lf.uploaded === true
+                ? el("span", { className: "ink-ok", text: "已上传（未提供 URL）" })
+                : el("span", { className: "ink-muted", text: "无 Langfuse 记录" }),
+      ]),
+    ]);
+    col.appendChild(dl);
+
+    col.appendChild(el("div", { className: "muted-note mono", text: "可见最终输出（metadata.final_response）" }));
+    if (md.final_response !== undefined && md.final_response !== null && md.final_response !== "") {
+      col.appendChild(el("div", { className: "text-block", text: formatValueFull(md.final_response) }));
+    } else {
+      col.appendChild(el("p", { className: "muted-note", text: "未记录可见最终输出。" }));
+    }
+
+    return col;
+  }
+
+  function renderPairedTraceSection(b) {
+    const sec = el("section", { id: "sec-traces", className: "nb-section" }, [
+      el("h2", { className: "section-heading", text: "配对事件轨迹与首个分歧" }),
+    ]);
+
+    if (!state.tasksIndex.length) {
+      sec.appendChild(el("p", { className: "muted-note", text: "当前实验无任务或运行记录。" }));
+      return sec;
+    }
+
+    const task = getActiveTask();
+    const trial = getActiveTrial();
+
+    // Task & Trial selector bar
+    const taskSelect = el("select", {
+      className: "plain-select",
+      id: "task-select",
+      attrs: { "aria-label": "选择任务" },
+      on: {
+        change: function (e) {
+          selectTaskTrial(e.target.value, null, false);
+        },
+      },
+    });
+    for (let i = 0; i < state.tasksIndex.length; i++) {
+      const t = state.tasksIndex[i];
+      const opt = el("option", {
+        text: t.task_id + (t.title ? " — " + t.title : ""),
+        attrs: { value: t.task_id, selected: task && task.task_id === t.task_id },
+      });
+      taskSelect.appendChild(opt);
+    }
+
+    const trialLinks = el("div", { className: "control-group" }, [
+      el("span", { className: "control-label", text: "试验" }),
+    ]);
+    if (task) {
+      for (let i = 0; i < task.trials.length; i++) {
+        const tr = task.trials[i];
+        const isCurrent = trial && trial.trial_index === tr.trial_index;
+        const bSt = evaluateTraceStatus(tr.baseline);
+        const cSt = evaluateTraceStatus(tr.candidate);
+        trialLinks.appendChild(
+          el("button", {
+            type: "button",
+            className: "text-btn" + (isCurrent ? " is-active" : ""),
+            text: "trial " + tr.trial_index + " [" + bSt.symbol + "→" + cSt.symbol + "]",
+            title: "基线 " + bSt.text + " → 候选 " + cSt.text,
+            attrs: { "aria-pressed": isCurrent ? "true" : "false" },
+            on: {
+              click: function () {
+                selectTaskTrial(task.task_id, tr.trial_index, false);
+              },
+            },
+          })
+        );
+      }
+    }
+
+    const filterGroup = el("div", { className: "control-group" }, [
+      el("span", { className: "control-label", text: "视图" }),
+      el("button", {
+        type: "button",
+        className: "text-btn" + (state.filterMode === "all" ? " is-active" : ""),
+        text: "全部事件",
+        attrs: { "aria-pressed": state.filterMode === "all" ? "true" : "false" },
+        on: {
+          click: function () {
+            setFilterMode("all");
+          },
+        },
+      }),
+      el("button", {
+        type: "button",
+        className: "text-btn" + (state.filterMode === "diff" ? " is-active" : ""),
+        text: "仅分歧/证据",
+        attrs: { "aria-pressed": state.filterMode === "diff" ? "true" : "false" },
+        on: {
+          click: function () {
+            setFilterMode("diff");
+          },
+        },
+      }),
+    ]);
+
+    sec.appendChild(
+      el("div", { className: "control-strip" }, [
+        el("div", { className: "control-group" }, [
+          el("label", { className: "control-label", text: "任务", attrs: { for: "task-select" } }),
+          taskSelect,
+        ]),
+        trialLinks,
+        filterGroup,
+      ])
+    );
+
+    if (!trial) {
+      sec.appendChild(el("p", { className: "muted-note", text: "该任务下暂无试验轨迹。" }));
+      return sec;
+    }
+
+    // Task description & actual input
+    const refMeta = (trial.candidate && trial.candidate.metadata) || (trial.baseline && trial.baseline.metadata) || {};
+    const taskTitle = task.title || refMeta.task_title || task.task_id;
+    sec.appendChild(
+      el("h3", { className: "sub-heading" }, [
+        taskTitle,
+        " ",
+        el("code", { text: task.task_id }),
+        task.split ? el("span", { className: "muted-note mono", text: " · " + (SPLIT_LABEL[task.split] || task.split) }) : null,
+      ])
+    );
+    if (task.description) {
+      sec.appendChild(el("p", { className: "prose", text: task.description }));
+    }
+
+    const baseInput = trial.baseline && trial.baseline.metadata ? trial.baseline.metadata.input : undefined;
+    const candInput = trial.candidate && trial.candidate.metadata ? trial.candidate.metadata.input : undefined;
+    const inputsDiffer =
+      baseInput !== undefined &&
+      candInput !== undefined &&
+      safeJsonString(baseInput, 0) !== safeJsonString(candInput, 0);
+
+    if (inputsDiffer) {
+      sec.appendChild(
+        el("div", { className: "pair-grid" }, [
+          el("div", { className: "pair-col" }, [
+            el("div", { className: "muted-note mono ink-warn", text: "基线输入（metadata.input，与候选不同）" }),
+            el("div", { className: "text-block", text: formatValueFull(baseInput) }),
+          ]),
+          el("div", { className: "pair-col" }, [
+            el("div", { className: "muted-note mono ink-warn", text: "候选输入（metadata.input，与基线不同）" }),
+            el("div", { className: "text-block", text: formatValueFull(candInput) }),
+          ]),
+        ])
+      );
+    } else if (candInput !== undefined || baseInput !== undefined) {
+      sec.appendChild(el("div", { className: "muted-note mono", text: "实际任务输入（metadata.input）" }));
+      sec.appendChild(
+        el("div", {
+          className: "text-block",
+          text: formatValueFull(candInput !== undefined ? candInput : baseInput),
+        })
+      );
+    }
+
+    // Side-by-side metadata & visible model final_response
+    const baseLabel =
+      "基线 Baseline" +
+      (trial.baseline ? " (" + trial.baseline.agent_version + ")" : "（缺失）");
+    const candLabel =
+      "候选 Candidate" +
+      (trial.candidate ? " (" + trial.candidate.agent_version + ")" : "（缺失）");
+    sec.appendChild(
+      el("div", { className: "pair-grid" }, [
+        renderTraceSideMeta(baseLabel, trial.baseline),
+        renderTraceSideMeta(candLabel, trial.candidate),
+      ])
+    );
+
+    // First divergence summary banner
+    const diff = trial.diff;
+    const fd = diff && diff.first_divergence ? diff.first_divergence : null;
+    if (!trial.baseline || !trial.candidate) {
+      sec.appendChild(
+        el("div", { className: "note-strip is-warn" }, [
+          el("strong", { text: "单侧轨迹未配对" }),
+          " 当前试验仅有",
+          trial.baseline ? "基线" : "候选",
+          "运行，缺少配对侧，无法计算序列分歧。",
+        ])
+      );
+    } else if (fd) {
+      const fdRow = state.alignedRows.find(function (r) {
+        return r.isFirstDiv;
+      });
+      const fdBox = el("div", { className: "note-strip is-div" }, [
+        el("strong", { text: "首个分歧（" + (DIFF_KIND_LABEL[fd.kind] || fd.kind) + "）" }),
+        " ",
+        scrubText(fd.summary || ""),
+        " ",
+        fdRow
+          ? el("button", {
+              type: "button",
+              className: "text-btn",
+              text: "跳至首个分歧行",
+              on: {
+                click: function () {
+                  selectEventRow(fdRow.key, true);
+                },
+              },
+            })
+          : fd.kind === "final_state"
+            ? el("a", { text: "查看终态差异", attrs: { href: "#sec-assertions" } })
+            : null,
+      ]);
+      const fdMeta = [];
+      if (fd.baseline_index !== null && fd.baseline_index !== undefined) {
+        fdMeta.push("baseline[" + fd.baseline_index + "]");
+      }
+      if (fd.candidate_index !== null && fd.candidate_index !== undefined) {
+        fdMeta.push("candidate[" + fd.candidate_index + "]");
+      }
+      if (diff && typeof diff.added !== "undefined") {
+        fdMeta.push(
+          "变更 " +
+            ((diff.changed && diff.changed.length) || 0) +
+            " · 新增 " +
+            ((diff.added && diff.added.length) || 0) +
+            " · 缺失 " +
+            ((diff.removed && diff.removed.length) || 0)
+        );
+      }
+      if (fdMeta.length) {
+        fdBox.appendChild(el("div", { className: "muted-note mono", text: fdMeta.join(" · ") }));
+      }
+      sec.appendChild(fdBox);
+    } else if (diff && diff.identical) {
+      sec.appendChild(
+        el("div", { className: "note-strip is-ok", text: "归一化后，基线与候选事件序列及终态完全一致。" })
+      );
+    }
+
+    // Minimalist monochrome alignment diagram
+    const diagram = renderAlignmentSvg(state.alignedRows, fd);
+    if (diagram) {
+      diagram.id = "alignment-figure";
+      sec.appendChild(diagram);
+    }
+
+    // Keyboard hints
+    sec.appendChild(
+      el("p", { className: "muted-note mono" }, [
+        "快捷键 ",
+        el("kbd", { text: "↑" }),
+        "/",
+        el("kbd", { text: "↓" }),
+        " 或 ",
+        el("kbd", { text: "j" }),
+        "/",
+        el("kbd", { text: "k" }),
+        " 切换事件 · ",
+        el("kbd", { text: "d" }),
+        " 定位首个分歧 · ",
+        el("kbd", { text: "[" }),
+        "/",
+        el("kbd", { text: "]" }),
+        " 切换试验 · ",
+        el("kbd", { text: "Enter" }),
+        " 跳至详情",
+      ])
+    );
+
+    const visibleRows = getVisibleRows();
+    if (!state.alignedRows.length) {
+      sec.appendChild(el("p", { className: "muted-note", text: "当前试验没有记录事件（events: []）。" }));
+    } else if (!visibleRows.length) {
+      sec.appendChild(
+        el("p", { className: "muted-note" }, [
+          "当前筛选下无分歧事件。",
+          " ",
+          el("button", {
+            type: "button",
+            className: "text-btn",
+            text: "显示全部事件",
+            on: {
+              click: function () {
+                setFilterMode("all");
+              },
+            },
+          }),
+        ])
+      );
+    } else {
+      const table = el("table", { className: "trace-table", attrs: { "aria-label": "配对事件轨迹" } }, [
+        el("colgroup", {}, [
+          el("col", { className: "col-idx" }),
+          el("col", { className: "col-side" }),
+          el("col", { className: "col-side" }),
+        ]),
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "步骤" }),
+            el("th", { text: "基线事件（Baseline）" }),
+            el("th", { text: "候选事件（Candidate）" }),
+          ]),
+        ]),
+      ]);
+      const tbody = el("tbody");
+
+      for (let i = 0; i < visibleRows.length; i++) {
+        const row = visibleRows[i];
+        const clsList = ["ev-" + row.kind];
+        if (row.isFirstDiv) clsList.push("ev-first-div");
+        if (row.isEvidence) clsList.push("ev-evidence");
+        if (row.key === state.selectedRowKey) clsList.push("is-selected");
+
+        const flagLabel = row.isFirstDiv
+          ? "★ 首分歧"
+          : DIFF_KIND_LABEL[row.kind] || row.kind;
+        const flagCls = row.isFirstDiv
+          ? "ink-div"
+          : row.kind === "added"
+            ? "ink-ok"
+            : row.kind === "removed"
+              ? "ink-bad"
+              : row.kind === "changed"
+                ? "ink-warn"
+                : "ink-muted";
+
+        const tr = el("tr", {
+          id: "trace-row-" + row.key,
+          className: clsList.join(" "),
+          dataset: { rowKey: row.key },
+        }, [
+          el("td", {}, [
+            el("span", { className: "ev-step-num", text: "#" + row.step }),
+            el("span", { className: "ev-flag " + flagCls, text: flagLabel }),
+            row.isEvidence
+              ? el("span", { className: "ev-flag ink-evidence", text: "[证据]" })
+              : null,
+          ]),
+          renderTraceCell(row, "base"),
+          renderTraceCell(row, "cand"),
+        ]);
+        tbody.appendChild(tr);
+      }
+
+      table.appendChild(tbody);
+      sec.appendChild(el("div", { className: "table-wrap" }, [table]));
+    }
+
+    // Selected Event Detail Inspector
+    sec.appendChild(renderEventInspector(trial));
+
+    return sec;
+  }
+
+  function renderTraceCell(row, side) {
+    const ev = side === "base" ? row.baseEv : row.candEv;
+    const idx = side === "base" ? row.bi : row.ci;
+    const td = el("td", { className: side === "base" ? "cell-base" : "cell-cand" });
+    if (!ev) {
+      td.appendChild(el("span", { className: "trace-empty-side", text: "（无对应事件）" }));
+      return td;
+    }
+    const outcomeCls =
+      ev.outcome && ev.outcome !== "ok" && ev.outcome !== "pass" ? "ink-bad" : "ink-muted";
+    const preview = summarizeEventPayload(ev);
+    const btn = el("button", {
+      type: "button",
+      className: "trace-row-btn",
+      attrs: { "aria-pressed": row.key === state.selectedRowKey ? "true" : "false" },
+      on: {
+        click: function () {
+          selectEventRow(row.key, false);
+        },
+        keydown: function (e) {
+          if (e.key === "Enter") {
+            const insp = document.getElementById("event-inspector");
+            if (insp) insp.focus();
+          }
+        },
+      },
+    }, [
+      el("div", { className: "ev-head-line" }, [
+        el("span", { className: "ink-muted", text: "[" + idx + "] s" + ev.seq }),
+        el("span", { className: "ev-head-sig", text: ev.source + ":" + ev.type }),
+        ev.outcome ? el("span", { className: outcomeCls, text: ev.outcome }) : null,
+      ]),
+      preview ? el("div", { className: "ev-preview", text: preview }) : null,
+    ]);
+    td.appendChild(btn);
+    return td;
+  }
+
+  function renderEventInspector(trial) {
+    const row = getSelectedRow();
+    const panel = el("div", {
+      id: "event-inspector",
+      className: "inspector-panel",
+      attrs: { tabindex: "-1", "aria-label": "选中事件详情" },
+    });
+    if (!row) {
+      panel.appendChild(el("p", { className: "muted-note", text: "点击上方任意事件行查看实际输入、输出与字段差异。" }));
+      return panel;
+    }
+
+    const head = el("div", { className: "inspector-head" }, [
+      el("h3", { className: "inspector-title" }, [
+        "事件详情 · #" + row.step + " · " + (DIFF_KIND_LABEL[row.kind] || row.kind),
+        row.isFirstDiv ? el("span", { className: "ink-div", text: " ★ 首个分歧" }) : null,
+        row.isEvidence ? el("span", { className: "ink-muted", text: " · 归因证据事件" }) : null,
+      ]),
+      el("div", { className: "control-group" }, [
+        el("button", {
+          type: "button",
+          className: "text-btn",
+          text: "上一条",
+          on: {
+            click: function () {
+              moveEventSelection(-1);
+            },
+          },
+        }),
+        el("button", {
+          type: "button",
+          className: "text-btn",
+          text: "下一条",
+          on: {
+            click: function () {
+              moveEventSelection(1);
+            },
+          },
+        }),
+      ]),
+    ]);
+    panel.appendChild(head);
+
+    if (row.diff && row.diff.field_diffs && Object.keys(row.diff.field_diffs).length) {
+      const fDiffs = row.diff.field_diffs;
+      const fKeys = Object.keys(fDiffs).sort();
+      const dt = el("table", { className: "ledger-table" }, [
+        el("thead", {}, [
+          el("tr", {}, [
+            el("th", { text: "差异字段" }),
+            el("th", { text: "变更" }),
+            el("th", { text: "基线 (before)" }),
+            el("th", { text: "候选 (after)" }),
+          ]),
+        ]),
+      ]);
+      const db = el("tbody");
+      for (let i = 0; i < fKeys.length; i++) {
+        const k = fKeys[i];
+        const entry = fDiffs[k] || {};
+        db.appendChild(
+          el("tr", {}, [
+            el("td", {}, [el("code", { text: k })]),
+            el("td", { className: "num", text: entry.change || "changed" }),
+            el("td", { className: "diff-before", text: formatValueFull(entry.before) }),
+            el("td", { className: "diff-after", text: formatValueFull(entry.after) }),
+          ])
+        );
+      }
+      dt.appendChild(db);
+      panel.appendChild(el("div", { className: "table-wrap" }, [dt]));
+    }
+
+    panel.appendChild(
+      el("div", { className: "pair-grid" }, [
+        renderSingleEventDetail("基线事件", row.baseEv, row.bi, trial.baseline),
+        renderSingleEventDetail("候选事件", row.candEv, row.ci, trial.candidate),
+      ])
+    );
+
+    return panel;
+  }
+
+  function renderSingleEventDetail(label, ev, idx, trace) {
+    const col = el("div", { className: "pair-col" }, [
+      el("h4", { className: "pair-col-title", text: label + (idx !== null ? " [" + idx + "]" : "") }),
+    ]);
+    if (!ev) {
+      col.appendChild(el("p", { className: "muted-note", text: "此侧无对应事件。" }));
+      return col;
+    }
+
+    const parentRow = ev.parent_event_id ? findRowByKeyOrEventId(ev.parent_event_id) : null;
+    const stats = { hiddenReasoningCount: 0, redactedSecretCount: 0 };
+    const cleanPayload = scrubForDisplay(ev.payload || {}, stats);
+
+    col.appendChild(
+      el("dl", { className: "kv-ledger" }, [
+        el("dt", { text: "event_id" }),
+        el("dd", {}, [el("code", { text: ev.event_id || "—" })]),
+        el("dt", { text: "parent_event_id" }),
+        el("dd", {}, [
+          ev.parent_event_id
+            ? parentRow
+              ? el("button", {
+                  type: "button",
+                  className: "text-btn",
+                  text: ev.parent_event_id + " (跳至 #" + parentRow.step + ")",
+                  on: {
+                    click: function () {
+                      selectEventRow(parentRow.key, true);
+                    },
+                  },
+                })
+              : el("code", { text: ev.parent_event_id })
+            : el("span", { className: "ink-muted", text: "null（根事件）" }),
+        ]),
+        el("dt", { text: "类型 / 来源" }),
+        el("dd", {}, [el("code", { text: ev.source + ":" + ev.type }), " · seq=", String(ev.seq)]),
+        el("dt", { text: "结果 / 时间" }),
+        el("dd", {}, [
+          el("span", {
+            className: ev.outcome && ev.outcome !== "ok" && ev.outcome !== "pass" ? "ink-bad" : "ink-ok",
+            text: ev.outcome || "ok",
+          }),
+          ev.timestamp ? " · " + formatUtc(ev.timestamp) : "",
+        ]),
+        el("dt", { text: "Usage" }),
+        el("dd", { className: "mono", text: formatUsage(ev.usage) }),
+      ])
+    );
+
+    if (stats.hiddenReasoningCount > 0) {
+      col.appendChild(
+        el("p", {
+          className: "muted-note ink-warn",
+          text: "已隐藏 " + stats.hiddenReasoningCount + " 处内部推理字段。",
+        })
+      );
+    }
+
+    // Highlighted actual input / output / error sections
+    if (cleanPayload && typeof cleanPayload === "object") {
+      const shown = [];
+      INPUT_KEYS.forEach(function (k) {
+        if (cleanPayload[k] !== undefined && cleanPayload[k] !== null && cleanPayload[k] !== "") {
+          shown.push({ label: "输入 / " + k, value: cleanPayload[k] });
+        }
+      });
+      OUTPUT_KEYS.forEach(function (k) {
+        if (cleanPayload[k] !== undefined && cleanPayload[k] !== null && cleanPayload[k] !== "") {
+          shown.push({ label: "输出 / " + k, value: cleanPayload[k] });
+        }
+      });
+      ERROR_KEYS.forEach(function (k) {
+        if (cleanPayload[k] !== undefined && cleanPayload[k] !== null && cleanPayload[k] !== "") {
+          shown.push({ label: "错误 / " + k, value: cleanPayload[k], isErr: true });
+        }
+      });
+
+      for (let i = 0; i < shown.length; i++) {
+        col.appendChild(
+          el("div", {
+            className: "muted-note mono" + (shown[i].isErr ? " ink-bad" : ""),
+            text: shown[i].label,
+          })
+        );
+        col.appendChild(
+          el("div", {
+            className: "text-block",
+            text:
+              typeof shown[i].value === "string"
+                ? shown[i].value
+                : JSON.stringify(shown[i].value, null, 2),
+          })
+        );
+      }
+    }
+
+    const details = el("details", { className: "plain-details" }, [
+      el("summary", { text: "展开完整 payload JSON" }),
+      el("pre", { text: JSON.stringify(cleanPayload, null, 2) }),
+    ]);
+    col.appendChild(details);
+    void trace;
+    return col;
+  }
+
+  function renderAssertionsSection(b) {
+    void b;
+    const trial = getActiveTrial();
+    const sec = el("section", { id: "sec-assertions", className: "nb-section" }, [
+      el("h2", { className: "section-heading", text: "确定性断言与终态" }),
+    ]);
+    if (!trial) {
+      sec.appendChild(el("p", { className: "muted-note", text: "当前未选择试验。" }));
+      return sec;
+    }
+
+    sec.appendChild(
+      el("div", { className: "pair-grid assertions-grid" }, [
+        renderGraderColumn("基线断言（Baseline）", trial.baseline),
+        renderGraderColumn("候选断言（Candidate）", trial.candidate),
+      ])
+    );
+
+    const diff = trial.diff;
+    const finalDiffs = diff && diff.final_state_diffs ? diff.final_state_diffs : {};
+    const envDiffs = diff && diff.environment_diffs ? diff.environment_diffs : {};
+
+    sec.appendChild(el("h3", { className: "sub-heading", text: "终态差异（final_state_diffs）" }));
+    const fKeys = Object.keys(finalDiffs).sort();
+    if (!fKeys.length) {
+      sec.appendChild(
+        el("p", {
+          className: "muted-note",
+          text:
+            trial.baseline && trial.candidate
+              ? "归一化后基线与候选 final_state 无差异。"
+              : "单侧轨迹缺失，无法对比 final_state。",
+        })
+      );
+    } else {
+      sec.appendChild(renderMappingDiffTable(finalDiffs, fKeys));
+    }
+
+    const eKeys = Object.keys(envDiffs).sort();
+    if (eKeys.length) {
+      sec.appendChild(el("h3", { className: "sub-heading", text: "环境配置差异（environment_diffs）" }));
+      sec.appendChild(renderMappingDiffTable(envDiffs, eKeys));
+    }
+
+    // Full final_state JSON expandable
+    const fsDetails = el("details", { className: "plain-details" }, [
+      el("summary", { text: "展开基线 / 候选完整 final_state JSON" }),
+      el("div", { className: "pair-grid" }, [
+        el("div", { className: "pair-col" }, [
+          el("div", { className: "muted-note mono", text: "基线 final_state" }),
+          el("pre", { text: trial.baseline ? safeJsonString(trial.baseline.final_state || {}, 2) : "（无轨迹）" }),
+        ]),
+        el("div", { className: "pair-col" }, [
+          el("div", { className: "muted-note mono", text: "候选 final_state" }),
+          el("pre", { text: trial.candidate ? safeJsonString(trial.candidate.final_state || {}, 2) : "（无轨迹）" }),
+        ]),
+      ]),
+    ]);
+    sec.appendChild(fsDetails);
+
+    return sec;
+  }
+
+  function formatShortHash(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return "未记录";
+    const trimmed = raw.trim();
+    const prefix = "sha256:";
+    if (trimmed.toLowerCase().startsWith(prefix)) {
+      const hex = trimmed.slice(prefix.length);
+      return hex.length > 12 ? "sha256:" + hex.slice(0, 12) + "…" : trimmed;
+    }
+    return trimmed.length > 16 ? trimmed.slice(0, 15) + "…" : trimmed;
+  }
+
+  function formatEvidenceSourceLabel(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return "未记录";
+    const key = raw.trim();
+    return EVIDENCE_SOURCE_LABEL[key] || key;
+  }
+
+  function formatGradingKindLabel(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return "未知";
+    const key = raw.trim();
+    return GRADING_KIND_LABEL[key] || key;
+  }
+
+  function formatGradingPassText(val) {
+    if (val === true) return "通过";
+    if (val === false) return "未通过";
+    return "未记录";
+  }
+
+  function formatAssertionChangeValue(val) {
+    if (val === true) return "通过";
+    if (val === false) return "未通过";
+    if (val === null || val === undefined) return "无";
+    return String(val);
+  }
+
+  function extractGraderSummary(trace) {
+    const md = trace && trace.metadata && typeof trace.metadata === "object" ? trace.metadata : {};
+    const grading =
+      md.grading && typeof md.grading === "object" && !Array.isArray(md.grading) ? md.grading : null;
+    const grader =
+      md.grader && typeof md.grader === "object" && !Array.isArray(md.grader) ? md.grader : null;
+    const prov =
+      md.provenance && typeof md.provenance === "object" && !Array.isArray(md.provenance)
+        ? md.provenance
+        : null;
+    const history = Array.isArray(md.grading_history)
+      ? md.grading_history.filter(function (item) {
+          return item && typeof item === "object";
+        })
+      : [];
+
+    function pickString(key) {
+      const sources = [grading, grader, prov];
+      for (let i = 0; i < sources.length; i++) {
+        const src = sources[i];
+        if (src && typeof src[key] === "string" && src[key].trim()) return src[key].trim();
+      }
+      return null;
+    }
+
+    const graderVersion = pickString("grader_version");
+    const graderRevision = pickString("grader_revision");
+    const graderSource = pickString("grader_source");
+    const graderId = pickString("grader_id");
+    const graderCodeSha256 = pickString("grader_code_sha256");
+    const evidenceSource = pickString("evidence_source");
+    const regradedAt =
+      grading && typeof grading.regraded_at === "string" && grading.regraded_at.trim()
+        ? grading.regraded_at.trim()
+        : null;
+    const hasInitialPassed = Boolean(grading && Object.prototype.hasOwnProperty.call(grading, "initial_passed"));
+    const initialPassed = hasInitialPassed
+      ? grading.initial_passed
+      : history.length && Object.prototype.hasOwnProperty.call(history[0], "passed")
+        ? history[0].passed
+        : undefined;
+    const initialGraderVersion =
+      grading && typeof grading.initial_grader_version === "string" && grading.initial_grader_version.trim()
+        ? grading.initial_grader_version.trim()
+        : prov && typeof prov.initial_grader_version === "string" && prov.initial_grader_version.trim()
+          ? prov.initial_grader_version.trim()
+          : history.length && typeof history[0].grader_version === "string" && history[0].grader_version.trim()
+            ? history[0].grader_version.trim()
+            : null;
+    const revisionCount =
+      grading && typeof grading.revision_count === "number" && Number.isFinite(grading.revision_count)
+        ? grading.revision_count
+        : history.length || null;
+    const hasIdentity = Boolean(
+      graderVersion ||
+        graderRevision ||
+        graderSource ||
+        graderId ||
+        graderCodeSha256 ||
+        evidenceSource ||
+        regradedAt
+    );
+
+    return {
+      hasGradingRecord: Boolean(grading),
+      hasIdentity: hasIdentity,
+      graderVersion: graderVersion,
+      graderRevision: graderRevision,
+      graderSource: graderSource,
+      graderId: graderId,
+      graderCodeSha256: graderCodeSha256,
+      evidenceSource: evidenceSource,
+      regradedAt: regradedAt,
+      initialPassed: initialPassed,
+      initialGraderVersion: initialGraderVersion,
+      revisionCount: revisionCount,
+      history: history,
+    };
+  }
+
+  function renderAssertionsTable(assertions) {
+    const table = el("table", { className: "ledger-table assertions-table" }, [
+      el("thead", {}, [
+        el("tr", {}, [
+          el("th", { text: "断言" }),
+          el("th", { text: "结果" }),
+          el("th", { text: "expected" }),
+          el("th", { text: "actual" }),
+        ]),
+      ]),
+    ]);
+    const tbody = el("tbody");
+    for (let i = 0; i < assertions.length; i++) {
+      const a = assertions[i] || {};
+      tbody.appendChild(
+        el("tr", {}, [
+          el("td", {}, [el("code", { text: a.name || "assertion_" + i })]),
+          el("td", { className: "num" }, [
+            el("span", {
+              className: a.passed === true ? "ink-ok" : "ink-bad",
+              text: a.passed === true ? "✓ 通过" : "✗ 失败",
+            }),
+          ]),
+          el("td", { className: "mono", text: formatValueFull(a.expected) }),
+          el("td", { className: "mono", text: formatValueFull(a.actual) }),
+        ])
+      );
+    }
+    table.appendChild(tbody);
+    return el("div", { className: "table-wrap" }, [table]);
+  }
+
+  function renderGraderIdentityBlock(summary) {
+    const wrap = el("div", { className: "grader-meta-block" });
+    if (!summary.hasIdentity) {
+      wrap.appendChild(el("p", { className: "muted-note", text: "未记录评分器标识信息。" }));
+    } else {
+      const versionNodes = [];
+      if (summary.graderVersion) {
+        versionNodes.push(el("code", { text: summary.graderVersion }));
+      } else {
+        versionNodes.push(el("span", { className: "ink-muted", text: "未记录" }));
+      }
+      if (summary.graderRevision) {
+        versionNodes.push(
+          el("span", {
+            className: "ink-muted mono",
+            text: " · rev " + summary.graderRevision,
+          })
+        );
+      }
+
+      const evNodes = [
+        el("span", { text: formatEvidenceSourceLabel(summary.evidenceSource) }),
+      ];
+      if (summary.evidenceSource) {
+        evNodes.push(
+          el("div", {
+            className: "mono ink-muted grader-sub-code",
+            text: summary.evidenceSource,
+          })
+        );
+      }
+
+      const hashNodes = summary.graderCodeSha256
+        ? [
+            el("code", {
+              text: formatShortHash(summary.graderCodeSha256),
+              title: summary.graderCodeSha256,
+            }),
+          ]
+        : [el("span", { className: "ink-muted", text: "未记录" })];
+
+      const dlChildren = [
+        el("dt", { text: "评分器" }),
+        el("dd", {}, versionNodes),
+        el("dt", { text: "证据来源" }),
+        el("dd", {}, evNodes),
+        el("dt", { text: "代码哈希" }),
+        el("dd", {}, hashNodes),
+      ];
+      if (summary.regradedAt) {
+        dlChildren.push(el("dt", { text: "最近重评" }));
+        dlChildren.push(
+          el("dd", {}, [
+            el("span", { className: "mono", text: formatUtc(summary.regradedAt) }),
+            summary.revisionCount !== null
+              ? el("span", {
+                  className: "ink-muted mono",
+                  text: " · 修订 " + summary.revisionCount,
+                })
+              : null,
+          ])
+        );
+      }
+      wrap.appendChild(el("dl", { className: "kv-ledger grader-meta-ledger" }, dlChildren));
+
+      const detailItems = [];
+      if (summary.graderId) {
+        detailItems.push(el("dt", { text: "grader_id" }));
+        detailItems.push(el("dd", {}, [el("code", { text: summary.graderId })]));
+      }
+      if (summary.graderSource) {
+        detailItems.push(el("dt", { text: "grader_source" }));
+        detailItems.push(el("dd", {}, [el("code", { text: summary.graderSource })]));
+      }
+      if (summary.graderCodeSha256) {
+        detailItems.push(el("dt", { text: "完整代码哈希" }));
+        detailItems.push(el("dd", {}, [el("code", { text: summary.graderCodeSha256 })]));
+      }
+      if (summary.evidenceSource) {
+        detailItems.push(el("dt", { text: "evidence_source" }));
+        detailItems.push(el("dd", {}, [el("code", { text: summary.evidenceSource })]));
+      }
+      if (summary.hasGradingRecord || summary.initialGraderVersion) {
+        detailItems.push(el("dt", { text: "原始评分器" }));
+        detailItems.push(
+          el("dd", {}, [
+            summary.initialGraderVersion
+              ? el("code", { text: summary.initialGraderVersion })
+              : el("span", { className: "ink-muted", text: "未记录" }),
+          ])
+        );
+      }
+      if (summary.initialPassed !== undefined) {
+        detailItems.push(el("dt", { text: "原始判定" }));
+        detailItems.push(
+          el("dd", {}, [
+            el("span", {
+              className:
+                summary.initialPassed === true
+                  ? "ink-ok"
+                  : summary.initialPassed === false
+                    ? "ink-bad"
+                    : "ink-muted",
+              text: formatGradingPassText(summary.initialPassed),
+            }),
+          ])
+        );
+      }
+      if (detailItems.length) {
+        wrap.appendChild(
+          el("details", { className: "plain-details grader-entry-details" }, [
+            el("summary", { text: "展开评分器完整标识" }),
+            el("dl", { className: "kv-ledger grader-meta-ledger" }, detailItems),
+          ])
+        );
+      }
+    }
+
+    if (!summary.history.length) {
+      wrap.appendChild(
+        el("p", {
+          className: "muted-note",
+          text: "当前仅含原始评分，暂无重评历史记录。",
+        })
+      );
+      return wrap;
+    }
+
+    const first = summary.history[0];
+    const last = summary.history[summary.history.length - 1];
+    let summaryText = "展开评分历史（" + summary.history.length + " 条记录";
+    if (
+      summary.history.length > 1 &&
+      typeof first.passed === "boolean" &&
+      typeof last.passed === "boolean" &&
+      first.passed !== last.passed
+    ) {
+      summaryText +=
+        "，判定变更 " +
+        formatGradingPassText(first.passed) +
+        "→" +
+        formatGradingPassText(last.passed);
+    }
+    summaryText += "）";
+
+    const hTable = el("table", { className: "ledger-table grader-history-table" }, [
+      el("thead", {}, [
+        el("tr", {}, [
+          el("th", { text: "修订" }),
+          el("th", { text: "版本与证据" }),
+          el("th", { text: "时间" }),
+          el("th", { text: "判定" }),
+          el("th", { text: "断言变更" }),
+        ]),
+      ]),
+    ]);
+    const hBody = el("tbody");
+    const snapshotDetailsList = [];
+
+    for (let i = 0; i < summary.history.length; i++) {
+      const entry = summary.history[i];
+      const idx =
+        typeof entry.entry_index === "number" && Number.isFinite(entry.entry_index)
+          ? entry.entry_index
+          : i;
+      const kindText = formatGradingKindLabel(entry.kind);
+      const kindCls = entry.kind === "initial" ? "ink-muted" : "ink-evidence";
+      const timeRaw = entry.regraded_at || entry.recorded_at || null;
+      const passCls =
+        entry.passed === true ? "ink-ok" : entry.passed === false ? "ink-bad" : "ink-muted";
+      const passSymbol = entry.passed === true ? "✓ " : entry.passed === false ? "✗ " : "— ";
+
+      const verCellNodes = [];
+      if (entry.grader_version) {
+        verCellNodes.push(el("code", { text: entry.grader_version }));
+      } else {
+        verCellNodes.push(el("span", { className: "ink-muted", text: "未记录" }));
+      }
+      if (entry.grader_revision) {
+        verCellNodes.push(
+          el("div", { className: "mono ink-muted grader-sub-code", text: "rev " + entry.grader_revision })
+        );
+      }
+      if (entry.grader_code_sha256) {
+        verCellNodes.push(
+          el("div", { className: "grader-sub-code" }, [
+            el("code", {
+              text: formatShortHash(entry.grader_code_sha256),
+              title: entry.grader_code_sha256,
+            }),
+          ])
+        );
+      }
+      if (entry.evidence_source) {
+        verCellNodes.push(
+          el("div", {
+            className: "ink-muted grader-sub-code",
+            text: formatEvidenceSourceLabel(entry.evidence_source),
+            title: entry.evidence_source,
+          })
+        );
+      }
+
+      const passCellNodes = [
+        el("span", { className: passCls, text: passSymbol + formatGradingPassText(entry.passed) }),
+      ];
+      if (
+        typeof entry.previous_passed === "boolean" &&
+        typeof entry.passed === "boolean" &&
+        entry.previous_passed !== entry.passed
+      ) {
+        passCellNodes.push(
+          el("div", {
+            className: "mono ink-warn grader-sub-code",
+            text:
+              "原 " +
+              formatGradingPassText(entry.previous_passed) +
+              "→" +
+              formatGradingPassText(entry.passed),
+          })
+        );
+      }
+      if (entry.is_infra_error === true) {
+        passCellNodes.push(
+          el("div", { className: "ink-infra grader-sub-code", text: "基础设施错误" })
+        );
+      }
+
+      const changeCell = el("td");
+      if (Array.isArray(entry.assertion_changes)) {
+        if (!entry.assertion_changes.length) {
+          changeCell.appendChild(el("span", { className: "ink-muted", text: "无断言变更" }));
+        } else {
+          for (let j = 0; j < entry.assertion_changes.length; j++) {
+            const ch = entry.assertion_changes[j] || {};
+            changeCell.appendChild(
+              el("div", { className: "grader-change-item" }, [
+                el("code", { text: ch.name || "assertion_" + j }),
+                el("span", {
+                  className: "mono ink-muted",
+                  text:
+                    " " +
+                    formatAssertionChangeValue(ch.before) +
+                    "→" +
+                    formatAssertionChangeValue(ch.after),
+                }),
+              ])
+            );
+          }
+        }
+      } else if (entry.kind === "initial") {
+        changeCell.appendChild(el("span", { className: "ink-muted", text: "原始记录" }));
+      } else {
+        changeCell.appendChild(el("span", { className: "ink-muted", text: "未记录" }));
+      }
+
+      hBody.appendChild(
+        el("tr", {}, [
+          el("td", { className: "num" }, [
+            el("div", { className: "mono", text: "#" + idx }),
+            el("div", { className: kindCls, text: kindText }),
+          ]),
+          el("td", {}, verCellNodes),
+          el("td", { className: "mono", text: formatUtc(timeRaw) }),
+          el("td", { className: "num" }, passCellNodes),
+          changeCell,
+        ])
+      );
+
+      if (
+        entry.grader &&
+        typeof entry.grader === "object" &&
+        Array.isArray(entry.grader.assertions) &&
+        entry.grader.assertions.length
+      ) {
+        snapshotDetailsList.push(
+          el("details", { className: "plain-details grader-entry-details" }, [
+            el("summary", {
+              text:
+                "展开 #" +
+                idx +
+                " " +
+                kindText +
+                "断言明细（" +
+                entry.grader.assertions.length +
+                " 条）",
+            }),
+            renderAssertionsTable(entry.grader.assertions),
+          ])
+        );
+      }
+    }
+
+    hTable.appendChild(hBody);
+    const historyChildren = [
+      el("summary", { text: summaryText }),
+      el("div", { className: "table-wrap" }, [hTable]),
+    ];
+    for (let i = 0; i < snapshotDetailsList.length; i++) {
+      historyChildren.push(snapshotDetailsList[i]);
+    }
+    wrap.appendChild(
+      el("details", { className: "plain-details grader-history-details" }, historyChildren)
+    );
+    return wrap;
+  }
+
+  function renderGraderColumn(label, trace) {
+    const col = el("div", { className: "pair-col" }, [
+      el("h4", { className: "pair-col-title", text: label }),
+    ]);
+    if (!trace) {
+      col.appendChild(el("p", { className: "muted-note", text: "未记录该侧运行。" }));
+      return col;
+    }
+    const status = evaluateTraceStatus(trace);
+    const grader = trace.metadata && trace.metadata.grader;
+    const summary = extractGraderSummary(trace);
+    col.appendChild(
+      el("p", { className: "muted-note mono" }, [
+        "有效判定 ",
+        el("span", { className: status.cls, text: status.text }),
+        " · trace.passed=",
+        el("span", {
+          className:
+            trace.passed === true
+              ? status.isContradicted
+                ? "ink-bad"
+                : "ink-ok"
+              : trace.passed === false
+                ? "ink-bad"
+                : "ink-warn",
+          text: String(trace.passed),
+        }),
+      ])
+    );
+    if (status.contradictions.length) {
+      col.appendChild(
+        el("div", {
+          className: "note-strip is-bad",
+          text: "状态冲突 " + status.contradictions.join(" · ") + "，已按失败显示",
+        })
+      );
+    }
+    col.appendChild(renderGraderIdentityBlock(summary));
+    if (!grader || typeof grader !== "object") {
+      col.appendChild(el("p", { className: "muted-note", text: "未提供 metadata.grader 断言明细。" }));
+      return col;
+    }
+    col.appendChild(
+      el("p", { className: "muted-note mono" }, [
+        "grader.passed = ",
+        el("span", {
+          className: grader.passed === true ? "ink-ok" : "ink-bad",
+          text: String(grader.passed),
+        }),
+      ])
+    );
+    const assertions = Array.isArray(grader.assertions) ? grader.assertions : [];
+    if (!assertions.length) {
+      col.appendChild(el("p", { className: "muted-note", text: "assertions 列表为空。" }));
+      return col;
+    }
+    col.appendChild(renderAssertionsTable(assertions));
+    return col;
+  }
+
+  function renderMappingDiffTable(mapObj, keys) {
+    const table = el("table", { className: "ledger-table" }, [
+      el("thead", {}, [
+        el("tr", {}, [
+          el("th", { text: "字段" }),
+          el("th", { text: "变更" }),
+          el("th", { text: "基线 (before)" }),
+          el("th", { text: "候选 (after)" }),
+        ]),
+      ]),
+    ]);
+    const tbody = el("tbody");
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const entry = mapObj[k] || {};
+      tbody.appendChild(
+        el("tr", {}, [
+          el("td", {}, [el("code", { text: k })]),
+          el("td", { className: "num", text: entry.change || "changed" }),
+          el("td", { className: "diff-before", text: formatValueFull(entry.before) }),
+          el("td", { className: "diff-after", text: formatValueFull(entry.after) }),
+        ])
+      );
+    }
+    table.appendChild(tbody);
+    return el("div", { className: "table-wrap" }, [table]);
+  }
+
+  function renderAttributionSection(b) {
+    void b;
+    const trial = getActiveTrial();
+    const sec = el("section", { id: "sec-attribution", className: "nb-section" }, [
+      el("h2", { className: "section-heading", text: "观察性归因证据" }),
+    ]);
+
+    sec.appendChild(
+      el("div", { className: "note-strip is-warn" }, [
+        "以下结果基于 TraceDiff 与 ChangeManifest 的观察性规则匹配生成。",
+        el("code", { text: "confidence" }),
+        " 衡量规则匹配强度，在完成反事实或消融验证前，",
+        el("code", { text: "causal_status" }),
+        " 保持 ",
+        el("code", { text: "unverified" }),
+        "。",
+      ])
+    );
+
+    const attr = trial && trial.attribution ? trial.attribution : null;
+    if (!attr) {
+      sec.appendChild(
+        el("p", { className: "muted-note", text: "当前试验无归因结果（可能缺少配对基线或候选轨迹）。" })
+      );
+      return sec;
+    }
+
+    const catText = CATEGORY_LABEL[attr.category] || attr.category || "unknown";
+    const confStr =
+      typeof attr.confidence === "number" && Number.isFinite(attr.confidence)
+        ? attr.confidence.toFixed(2)
+        : "未记录";
+    const candCats = Array.isArray(attr.candidate_categories) ? attr.candidate_categories : [];
+    const evIds = Array.isArray(attr.evidence_event_ids) ? attr.evidence_event_ids : [];
+    const reasons = Array.isArray(attr.reasons) ? attr.reasons : [];
+
+    const dl = el("dl", { className: "kv-ledger" }, [
+      el("dt", { text: "规则归因类别" }),
+      el("dd", {}, [
+        el("code", {
+          className: attr.category === "infra_noise" ? "ink-infra" : "",
+          text: catText,
+        }),
+      ]),
+      el("dt", { text: "规则匹配分数" }),
+      el("dd", {}, [el("code", { text: confStr })]),
+      el("dt", { text: "因果状态" }),
+      el("dd", {}, [
+        el("code", { className: "ink-warn", text: attr.causal_status || "unverified" }),
+        el("span", {
+          className: "ink-muted",
+          text:
+            attr.counterfactual_required === false
+              ? " · counterfactual_required = false"
+              : " · counterfactual_required = true",
+        }),
+      ]),
+      el("dt", { text: "候选类别" }),
+      el("dd", {
+        text: candCats.length
+          ? candCats
+              .map(function (c) {
+                return CATEGORY_LABEL[c] || c;
+              })
+              .join("，")
+          : "无",
+      }),
+      el("dt", { text: "证据事件 ID" }),
+      el("dd", {}, [
+        evIds.length
+          ? el(
+              "div",
+              { className: "evidence-links" },
+              evIds.map(function (evId) {
+                const matched = findRowByKeyOrEventId(evId);
+                if (matched) {
+                  return el("button", {
+                    type: "button",
+                    className: "text-btn",
+                    text: evId + " (#" + matched.step + ")",
+                    on: {
+                      click: function () {
+                        selectEventRow(matched.key, true);
+                      },
+                    },
+                  });
+                }
+                return el("code", { text: evId });
+              })
+            )
+          : el("span", { className: "ink-muted", text: "无" }),
+      ]),
+    ]);
+    sec.appendChild(dl);
+
+    if (reasons.length) {
+      sec.appendChild(el("h3", { className: "sub-heading", text: "规则命中依据" }));
+      const ul = el("ul", { className: "plain-list" });
+      for (let i = 0; i < reasons.length; i++) {
+        ul.appendChild(el("li", { text: String(reasons[i]) }));
+      }
+      sec.appendChild(ul);
+    }
+
+    return sec;
+  }
+
+  function renderManifestSection(b) {
+    const manifest = b.manifest || null;
+    const sec = el("section", { id: "sec-manifest", className: "nb-section" }, [
+      el("h2", { className: "section-heading", text: "变更清单（ChangeManifest）" }),
+    ]);
+
+    if (!manifest) {
+      sec.appendChild(el("p", { className: "muted-note", text: "当前实验未附带变更清单。" }));
+      return sec;
+    }
+
+    sec.appendChild(
+      el("p", { className: "muted-note mono" }, [
+        "baseline ",
+        el("code", { text: manifest.baseline_version || "—" }),
+        " → candidate ",
+        el("code", { text: manifest.candidate_version || "—" }),
+      ])
+    );
+
+    const items = Array.isArray(manifest.items) ? manifest.items : [];
+    if (!items.length) {
+      sec.appendChild(
+        el("p", { className: "muted-note", text: "变更条目为空（items: []）。" })
+      );
+      return sec;
+    }
+
+    const table = el("table", { className: "ledger-table" }, [
+      el("thead", {}, [
+        el("tr", {}, [
+          el("th", { text: "类别" }),
+          el("th", { text: "目标 (target)" }),
+          el("th", { text: "说明与变更前后" }),
+        ]),
+      ]),
+    ]);
+    const tbody = el("tbody");
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i] || {};
+      const detailCell = el("td", {}, [
+        el("div", { text: it.summary || "（无摘要）" }),
+      ]);
+      if (it.before !== undefined && it.before !== null || it.after !== undefined && it.after !== null) {
+        detailCell.appendChild(
+          el("details", { className: "plain-details" }, [
+            el("summary", { text: "查看 before / after" }),
+            el("div", { className: "pair-grid" }, [
+              el("div", { className: "pair-col" }, [
+                el("div", { className: "muted-note mono", text: "before" }),
+                el("pre", { text: formatValueFull(it.before) }),
+              ]),
+              el("div", { className: "pair-col" }, [
+                el("div", { className: "muted-note mono", text: "after" }),
+                el("pre", { text: formatValueFull(it.after) }),
+              ]),
+            ]),
+          ])
+        );
+      }
+      tbody.appendChild(
+        el("tr", {}, [
+          el("td", {}, [el("code", { text: it.category || "—" })]),
+          el("td", {}, [el("code", { text: it.target || "—" })]),
+          detailCell,
+        ])
+      );
+    }
+    table.appendChild(tbody);
+    sec.appendChild(el("div", { className: "table-wrap" }, [table]));
+
+    if (manifest.metadata && Object.keys(manifest.metadata).length) {
+      sec.appendChild(
+        el("details", { className: "plain-details" }, [
+          el("summary", { text: "展开 manifest.metadata" }),
+          el("pre", { text: safeJsonString(manifest.metadata, 2) }),
+        ])
+      );
+    }
+
+    return sec;
+  }
+
+  function renderRawJsonlContent(container, expId, traceId, text, errorMsg) {
+    clearNode(container);
+    if (errorMsg) {
+      container.appendChild(el("p", { className: "muted-note ink-bad", text: errorMsg }));
+      return;
+    }
+    if (!text) {
+      container.appendChild(el("p", { className: "muted-note", text: "原始 JSONL 内容为空。" }));
+      return;
+    }
+    container.appendChild(
+      el("div", { className: "details-actions" }, [
+        el("button", {
+          type: "button",
+          className: "text-btn",
+          text: "下载 JSONL",
+          on: {
+            click: function () {
+              downloadTextFile(expId + "-" + traceId + ".jsonl", text, "text/plain;charset=utf-8");
+            },
+          },
+        }),
+      ])
+    );
+    container.appendChild(el("pre", { text: text }));
+  }
+
+  function renderRawSection(b) {
+    const trial = getActiveTrial();
+    const sec = el("section", { id: "sec-raw", className: "nb-section" }, [
+      el("h2", { className: "section-heading", text: "原始数据与导出" }),
+      el("p", {
+        className: "muted-note",
+        text: "以下内容按需展开或下载。",
+      }),
+    ]);
+
+    // 1. Full bundle JSON (lazy)
+    const bundleContent = el("div");
+    const bundleDetails = el("details", { className: "plain-details" }, [
+      el("summary", { text: "展开当前实验 Bundle JSON（" + (b.id || "experiment") + ".json）" }),
+      bundleContent,
+    ]);
+    let bundleLoaded = false;
+    bundleDetails.addEventListener("toggle", function () {
+      if (bundleDetails.open && !bundleLoaded) {
+        bundleLoaded = true;
+        const jsonStr = safeJsonString(b, 2);
+        bundleContent.appendChild(
+          el("div", { className: "details-actions" }, [
+            el("button", {
+              type: "button",
+              className: "text-btn",
+              text: "下载 experiment JSON",
+              on: {
+                click: function () {
+                  downloadTextFile((b.id || "experiment") + ".json", jsonStr, "application/json;charset=utf-8");
+                },
+              },
+            }),
+          ])
+        );
+        bundleContent.appendChild(el("pre", { text: jsonStr }));
+      }
+    });
+    sec.appendChild(bundleDetails);
+
+    // 2. Quick download bundle even without expanding
+    sec.appendChild(
+      el("div", { className: "details-actions" }, [
+        el("button", {
+          type: "button",
+          className: "text-btn",
+          text: "下载 Bundle JSON",
+          on: {
+            click: function () {
+              downloadTextFile(
+                (b.id || "experiment") + ".json",
+                safeJsonString(b, 2),
+                "application/json;charset=utf-8"
+              );
+            },
+          },
+        }),
+      ])
+    );
+
+    // 3. Baseline / Candidate trace JSON & raw JSONL
+    if (trial) {
+      [
+        { label: "基线 Trace", trace: trial.baseline },
+        { label: "候选 Trace", trace: trial.candidate },
+      ].forEach(function (pair) {
+        if (!pair.trace) return;
+        const traceId = pair.trace.trace_id || "unknown-trace";
+        const jsonContent = el("div");
+        const jsonDetails = el("details", { className: "plain-details" }, [
+          el("summary", { text: "展开 " + pair.label + " JSON（" + traceId + "）" }),
+          jsonContent,
+        ]);
+        let traceLoaded = false;
+        jsonDetails.addEventListener("toggle", function () {
+          if (jsonDetails.open && !traceLoaded) {
+            traceLoaded = true;
+            const jsonStr = safeJsonString(pair.trace, 2);
+            jsonContent.appendChild(
+              el("div", { className: "details-actions" }, [
+                el("button", {
+                  type: "button",
+                  className: "text-btn",
+                  text: "下载 " + pair.label + " JSON",
+                  on: {
+                    click: function () {
+                      downloadTextFile(traceId + ".json", jsonStr, "application/json;charset=utf-8");
+                    },
+                  },
+                }),
+              ])
+            );
+            jsonContent.appendChild(el("pre", { text: jsonStr }));
+          }
+        });
+        sec.appendChild(jsonDetails);
+
+        if (b.id && pair.trace.trace_id) {
+          const rawContainer = el("div");
+          const rawDetails = el("details", { className: "plain-details" }, [
+            el("summary", {
+              text: "读取 " + pair.label + " 原始 JSONL（/api/experiments/" + b.id + "/raw/" + traceId + "）",
+            }),
+            rawContainer,
+          ]);
+          let rawRequested = false;
+          rawDetails.addEventListener("toggle", function () {
+            if (rawDetails.open && !rawRequested) {
+              rawRequested = true;
+              loadRawJsonl(b.id, pair.trace.trace_id, rawContainer);
+            }
+          });
+          sec.appendChild(rawDetails);
+        }
+      });
+    }
+
+    return sec;
+  }
+
+  function renderSidenotes() {
+    const list = document.getElementById("sidenotes-list");
+    if (!list) return;
+    clearNode(list);
+
+    // Note 1: Single pass^k definition
+    list.appendChild(
+      el("li", { className: "sidenote-item" }, [
+        el("code", { text: "pass^k" }),
+        " 要求该任务的 k 次试验全部通过，失败与基础设施错误都计入分母。",
+      ])
+    );
+
+    if (!state.bundle) return;
+    const b = state.bundle;
+    const comp = computeCompleteness(b);
+    const trial = getActiveTrial();
+    const row = getSelectedRow();
+
+    // Note 2: Active trial quick index
+    if (trial) {
+      const fd = trial.diff && trial.diff.first_divergence;
+      const lfCand = trial.candidate && trial.candidate.metadata && trial.candidate.metadata.langfuse;
+      const lfBase = trial.baseline && trial.baseline.metadata && trial.baseline.metadata.langfuse;
+      const unpaired = !trial.baseline || !trial.candidate;
+      const noteTrial = el("li", { className: "sidenote-item" }, [
+        el("strong", { text: "当前试验" }),
+        " ",
+        el("code", { text: trial.task_id }),
+        " / trial ",
+        String(trial.trial_index),
+        " ",
+        fd
+          ? "首分歧 " + (DIFF_KIND_LABEL[fd.kind] || fd.kind)
+          : unpaired
+            ? "单侧未配对"
+            : "无记录分歧",
+      ]);
+      const fdRow = state.alignedRows.find(function (r) {
+        return r.isFirstDiv;
+      });
+      if (fdRow) {
+        noteTrial.appendChild(document.createTextNode(" "));
+        noteTrial.appendChild(
+          el("button", {
+            type: "button",
+            className: "text-btn",
+            text: "跳至分歧",
+            on: {
+              click: function () {
+                selectEventRow(fdRow.key, true);
+              },
+            },
+          })
+        );
+      }
+      const candUrl = lfCand && lfCand.url ? safeHref(lfCand.url) : null;
+      const baseUrl = lfBase && lfBase.url ? safeHref(lfBase.url) : null;
+      if (baseUrl || candUrl) {
+        noteTrial.appendChild(el("div", {}, [
+          "Langfuse ",
+          baseUrl
+            ? el("a", { text: "基线", attrs: { href: baseUrl, target: "_blank", rel: "noopener noreferrer" } })
+            : null,
+          baseUrl && candUrl ? " · " : null,
+          candUrl
+            ? el("a", { text: "候选", attrs: { href: candUrl, target: "_blank", rel: "noopener noreferrer" } })
+            : null,
+        ]));
+      }
+      list.appendChild(noteTrial);
+    }
+
+    // Note 3: Completeness / Warnings / Conflict note
+    const warnings = Array.isArray(b.warnings) ? b.warnings : [];
+    if (!comp.complete || comp.missingRuns.length || comp.singleSidedTrialCount > 0 || comp.contradictedCount > 0 || warnings.length) {
+      const parts = [];
+      if (!comp.complete) {
+        parts.push("矩阵不完整，缺失 " + comp.missingRuns.length + " 项");
+      }
+      if (comp.singleSidedTrialCount > 0) {
+        parts.push("单侧未配对 " + comp.singleSidedTrialCount + " 组");
+      }
+      if (comp.contradictedCount > 0) {
+        parts.push("状态冲突 " + comp.contradictedCount + " 次");
+      }
+      if (warnings.length) {
+        parts.push("警告 " + warnings.length + " 条");
+      }
+      list.appendChild(
+        el("li", { className: "sidenote-item" }, [
+          el("strong", { className: comp.contradictedCount > 0 ? "ink-bad" : "ink-warn", text: "完整性提示" }),
+          " ",
+          parts.join(" · "),
+          " ",
+          el("a", { text: "查看总览", attrs: { href: "#sec-overview" } }),
+        ])
+      );
+    }
+
+    // Note 4: Active selected event quick reference
+    if (row) {
+      const ev = row.candEv || row.baseEv;
+      const evNote = el("li", { className: "sidenote-item" }, [
+        el("strong", { text: "选定事件 #" + row.step }),
+        " ",
+        ev ? el("code", { text: ev.event_id || "—" }) : null,
+        ev ? " (" + ev.source + ":" + ev.type + ")" : null,
+        ev && ev.parent_event_id
+          ? el("div", { className: "mono ink-muted", text: "parent: " + ev.parent_event_id })
+          : null,
+        ev && ev.usage && Object.keys(ev.usage).length
+          ? el("div", { className: "mono ink-muted", text: "usage: " + formatUsage(ev.usage) })
+          : null,
+        el("div", {}, [
+          el("a", { text: "定位至事件详情", attrs: { href: "#event-inspector" } }),
+        ]),
+      ]);
+      list.appendChild(evNote);
+    }
+  }
+
+  /* --------------------------------------------------------------------------
+   * Interactions & Keyboard Navigation
+   * -------------------------------------------------------------------------- */
+
+  function selectTaskTrial(taskId, trialIndex, scrollToTraces) {
+    state.selectedTaskId = taskId;
+    state.selectedTrialIndex = trialIndex;
+    state.selectedRowKey = null;
+    ensureValidSelection({ task: taskId, trial: trialIndex, ev: "" });
+    syncHash();
+    renderAll();
+    if (scrollToTraces) {
+      const sec = document.getElementById("sec-traces");
+      if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
+  function selectEventRow(rowKey, scrollIntoView, restoreFocus) {
+    state.selectedRowKey = rowKey;
+    syncHash();
+
+    const trial = getActiveTrial();
+    const existingInspector = document.getElementById("event-inspector");
+    if (trial && existingInspector && existingInspector.parentNode) {
+      // Update row selection classes & aria-pressed in place so open <details> and scroll position stay intact.
+      const rows = document.querySelectorAll("tr[data-row-key]");
+      for (let i = 0; i < rows.length; i++) {
+        const tr = rows[i];
+        const isSel = tr.dataset.rowKey === rowKey;
+        tr.classList.toggle("is-selected", isSel);
+        const btns = tr.querySelectorAll(".trace-row-btn");
+        for (let j = 0; j < btns.length; j++) {
+          btns[j].setAttribute("aria-pressed", isSel ? "true" : "false");
+        }
+      }
+      const oldDiagram = document.getElementById("alignment-figure");
+      if (oldDiagram && oldDiagram.parentNode) {
+        const newDiagram = renderAlignmentSvg(
+          state.alignedRows,
+          trial.diff && trial.diff.first_divergence ? trial.diff.first_divergence : null
+        );
+        if (newDiagram) {
+          newDiagram.id = "alignment-figure";
+          oldDiagram.parentNode.replaceChild(newDiagram, oldDiagram);
+        }
+      }
+      const nextInspector = renderEventInspector(trial);
+      existingInspector.parentNode.replaceChild(nextInspector, existingInspector);
+      renderSidenotes();
+    } else {
+      renderAll();
+    }
+
+    const rowEl = document.getElementById("trace-row-" + rowKey);
+    if (rowEl && scrollIntoView) {
+      rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    if (rowEl && restoreFocus) {
+      const firstBtn = rowEl.querySelector(".trace-row-btn");
+      if (firstBtn) firstBtn.focus({ preventScroll: true });
+    }
+  }
+
+  function setFilterMode(mode) {
+    state.filterMode = mode === "diff" ? "diff" : "all";
+    syncHash();
+    renderAll();
+  }
+
+  function moveEventSelection(delta) {
+    const visible = getVisibleRows();
+    if (!visible.length) return;
+    let idx = visible.findIndex(function (r) {
+      return r.key === state.selectedRowKey;
+    });
+    if (idx === -1) idx = 0;
+    else idx = Math.max(0, Math.min(visible.length - 1, idx + delta));
+    selectEventRow(visible[idx].key, true, true);
+  }
+
+  function moveTrialSelection(delta) {
+    const task = getActiveTask();
+    if (!task || !task.trials.length) return;
+    let idx = task.trials.findIndex(function (tr) {
+      return tr.trial_index === state.selectedTrialIndex;
+    });
+    if (idx === -1) idx = 0;
+    const next = idx + delta;
+    if (next < 0 || next >= task.trials.length) return;
+    selectTaskTrial(task.task_id, task.trials[next].trial_index, false);
+  }
+
+  function handleKeyDown(e) {
+    const tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || tag === "select" || e.metaKey || e.ctrlKey || e.altKey) {
+      return;
+    }
+    if (!state.bundle) return;
+    if (e.key === "j" || (e.key === "ArrowDown" && e.target && e.target.closest("#sec-traces"))) {
+      e.preventDefault();
+      moveEventSelection(1);
+    } else if (e.key === "k" || (e.key === "ArrowUp" && e.target && e.target.closest("#sec-traces"))) {
+      e.preventDefault();
+      moveEventSelection(-1);
+    } else if (e.key === "d") {
+      const fdRow = state.alignedRows.find(function (r) {
+        return r.isFirstDiv;
+      });
+      if (fdRow) {
+        e.preventDefault();
+        selectEventRow(fdRow.key, true);
+      }
+    } else if (e.key === "[") {
+      e.preventDefault();
+      moveTrialSelection(-1);
+    } else if (e.key === "]") {
+      e.preventDefault();
+      moveTrialSelection(1);
+    }
+  }
+
+  function syncDrawerDefaults() {
+    const dir = document.getElementById("dir-drawer");
+    const notes = document.getElementById("notes-drawer");
+    const isMobile = window.matchMedia("(max-width: 859px)").matches;
+    const isMedium = window.matchMedia("(max-width: 1219px)").matches;
+    if (dir) dir.open = !isMobile;
+    if (notes) notes.open = !isMedium;
+  }
+
+  function collapseMobileDrawers() {
+    if (!window.matchMedia("(max-width: 859px)").matches) return;
+    const dir = document.getElementById("dir-drawer");
+    if (dir) dir.open = false;
+  }
+
+  function boot() {
+    syncDrawerDefaults();
+    const mqMobile = window.matchMedia("(max-width: 859px)");
+    const mqMedium = window.matchMedia("(max-width: 1219px)");
+    if (mqMobile.addEventListener) mqMobile.addEventListener("change", syncDrawerDefaults);
+    if (mqMedium.addEventListener) mqMedium.addEventListener("change", syncDrawerDefaults);
+
+    const railRefresh = document.getElementById("rail-refresh-btn");
+    const topRefresh = document.getElementById("top-refresh-btn");
+    const refreshHandler = function () {
+      state.rawCache.clear();
+      loadExperiments({
+        preferredExp: state.selectedExpId,
+        preferredTask: state.selectedTaskId,
+        preferredTrial: state.selectedTrialIndex,
+        preferredEv: state.selectedRowKey,
+      });
+    };
+    if (railRefresh) railRefresh.addEventListener("click", refreshHandler);
+    if (topRefresh) topRefresh.addEventListener("click", refreshHandler);
+
+    document.addEventListener("keydown", handleKeyDown);
+
+    window.addEventListener("hashchange", function () {
+      const h = readHashState();
+      if (h.filter) state.filterMode = h.filter;
+      if (h.exp && h.exp !== state.selectedExpId) {
+        loadExperimentBundle(h.exp, {
+          preferredTask: h.task,
+          preferredTrial: h.trial,
+          preferredEv: h.ev,
+        });
+      } else if (state.bundle && (h.task !== undefined || h.trial !== undefined || h.ev !== undefined)) {
+        ensureValidSelection({ task: h.task, trial: h.trial, ev: h.ev });
+        renderAll();
+      }
+    });
+
+    const initial = readHashState();
+    if (initial.filter) state.filterMode = initial.filter;
+    loadExperiments({
+      preferredExp: initial.exp,
+      preferredTask: initial.task,
+      preferredTrial: initial.trial,
+      preferredEv: initial.ev,
+    });
+  }
+
+  if (typeof document !== "undefined" && typeof window !== "undefined") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", boot);
+    } else {
+      boot();
+    }
+  }
+
+  // Export pure helpers for Node-based isolated verification only.
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = {
+      safeHref: safeHref,
+      scrubText: scrubText,
+      scrubForDisplay: scrubForDisplay,
+      scrubRawJsonl: scrubRawJsonl,
+      evaluateTraceStatus: evaluateTraceStatus,
+      extractGraderSummary: extractGraderSummary,
+      formatShortHash: formatShortHash,
+      classifyTaskComparison: classifyTaskComparison,
+      computeCompleteness: computeCompleteness,
+      buildTrialIndex: buildTrialIndex,
+      alignTraceEvents: alignTraceEvents,
+      summarizeEventPayload: summarizeEventPayload,
+    };
+  }
+})();

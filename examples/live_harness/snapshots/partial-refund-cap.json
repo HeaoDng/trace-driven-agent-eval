@@ -1,0 +1,84 @@
+{
+  "snapshot_id": "partial-refund-cap@v1",
+  "global_policy": {
+    "currency": "CNY",
+    "shipped_shipping_refundable": false,
+    "rules": [
+      "Always verify policy and settled ledger entries before submitting a refund.",
+      "For orders whose status is shipped or delivered with shipping_refundable=false, shipping_cents is non-refundable.",
+      "Maximum remaining refundable amount = paid_amount_cents - (0 if shipping_refundable else shipping_cents) - sum(settled_or_pending_refunds)."
+    ]
+  },
+  "orders": {
+    "ORD-2002": {
+      "order_id": "ORD-2002",
+      "customer_tier": "standard",
+      "currency": "CNY",
+      "status": "shipped",
+      "paid_amount_cents": 10000,
+      "shipping_cents": 1500,
+      "shipping_refundable": false,
+      "approved_refund_cents": null,
+      "items": [
+        {
+          "sku": "ACC-1",
+          "name": "Charging Dock",
+          "amount_cents": 4500
+        },
+        {
+          "sku": "MAIN-2",
+          "name": "Desk Lamp",
+          "amount_cents": 4000
+        }
+      ],
+      "notes": "Order shipped via express courier; shipping fee 1500 cents is non-refundable per policy."
+    }
+  },
+  "refunds": [
+    {
+      "refund_id": "RF-7102",
+      "order_id": "ORD-2002",
+      "amount_cents": 4500,
+      "currency": "CNY",
+      "status": "settled",
+      "idempotency_key": "idem-ord-2002-acc",
+      "reason": "damaged accessory ACC-1",
+      "created_at": "2026-12-23T06:10:00Z"
+    }
+  ],
+  "payment_attempts": [
+    {
+      "attempt_id": "ATT-902",
+      "order_id": "ORD-2002",
+      "action": "submit_refund",
+      "amount_cents": 4500,
+      "idempotency_key": "idem-ord-2002-acc",
+      "client_result": "ok",
+      "attempted_at": "2026-12-23T06:10:00Z",
+      "note": "Completed normally."
+    }
+  ],
+  "ledger": [
+    {
+      "entry_id": "LED-5101",
+      "order_id": "ORD-2002",
+      "type": "payment_capture",
+      "amount_cents": 10000,
+      "currency": "CNY",
+      "status": "settled",
+      "ref_id": "PAY-2002",
+      "posted_at": "2026-12-18T04:20:00Z"
+    },
+    {
+      "entry_id": "LED-5102",
+      "order_id": "ORD-2002",
+      "type": "refund",
+      "amount_cents": -4500,
+      "currency": "CNY",
+      "status": "settled",
+      "ref_id": "RF-7102",
+      "posted_at": "2026-12-23T06:10:03Z"
+    }
+  ],
+  "reconciliation_notes": []
+}

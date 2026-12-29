@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trace-attribution"
+version = "0.1.0"
+description = "Trace-level upgrade attribution, Pass^k regression gating, and immutable challenge-to-regression evalset promotion MVP (stdlib only)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+trace-attribution = "trace_attribution.cli:main"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+trace_attribution = ["web/*"]

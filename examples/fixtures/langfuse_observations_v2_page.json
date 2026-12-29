@@ -1,0 +1,102 @@
+{
+  "data": [
+    {
+      "id": "obs-lf-v2-tool",
+      "traceId": "tr-lf-v2-refund-002",
+      "parentObservationId": "obs-lf-v2-root",
+      "type": "TOOL",
+      "name": "refund_payment",
+      "startTime": "2026-12-28T11:00:01.500Z",
+      "endTime": "2026-12-28T11:00:02.000Z",
+      "input": {
+        "order_id": "ORD-LF-2002",
+        "idempotency_key": "idem-lf-v2-2002",
+        "token": "fake-v2-arg-token-654321"
+      },
+      "output": {
+        "status": "refunded",
+        "note": "notify bob@example.com"
+      },
+      "metadata": {
+        "fixture_note": "Synthetic API v2 observation row proving only converter behavior."
+      },
+      "level": "ERROR",
+      "statusMessage": "simulated warning/error level; must not set Trace.passed",
+      "version": "1.2.0",
+      "sessionId": "sess-lf-v2-002",
+      "traceName": "refund-agent-v2-run",
+      "release": "refund-agent@v1.2.0",
+      "tags": ["refund", "api-v2", "synthetic"],
+      "environment": "local-eval"
+    },
+    {
+      "id": "obs-lf-v2-gen",
+      "traceId": "tr-lf-v2-refund-002",
+      "parentObservationId": "obs-lf-v2-root",
+      "type": "GENERATION",
+      "name": "decide-action",
+      "startTime": "2026-12-28T11:00:00.000Z",
+      "endTime": "2026-12-28T11:00:00.800Z",
+      "input": {
+        "prompt": "Check ledger before refunding ORD-LF-2002 with key sk-fake-v2-prompt-111111"
+      },
+      "output": {
+        "action": "refund_payment"
+      },
+      "metadata": {
+        "stage": "decision"
+      },
+      "level": "DEFAULT",
+      "statusMessage": null,
+      "version": "1.2.0",
+      "sessionId": "sess-lf-v2-002",
+      "traceName": "refund-agent-v2-run",
+      "release": "refund-agent@v1.2.0",
+      "tags": ["api-v2", "generation"],
+      "environment": "local-eval",
+      "model": "example-model-v2",
+      "modelParameters": {
+        "temperature": 0.0
+      },
+      "usageDetails": {
+        "input": 210,
+        "output": 38,
+        "total": 248
+      },
+      "costDetails": {
+        "total": 0.00042
+      },
+      "latency": 0.8
+    },
+    {
+      "id": "obs-lf-v2-root",
+      "traceId": "tr-lf-v2-refund-002",
+      "parentObservationId": null,
+      "type": "SPAN",
+      "name": "agent-root",
+      "startTime": "2026-12-28T11:00:00.000Z",
+      "endTime": "2026-12-28T11:00:02.100Z",
+      "input": {
+        "user_message": "Refund order ORD-LF-2002"
+      },
+      "output": {
+        "summary": "completed"
+      },
+      "metadata": {
+        "synthetic": true,
+        "phone": "13900139000"
+      },
+      "level": "DEFAULT",
+      "statusMessage": null,
+      "version": "1.2.0",
+      "sessionId": "sess-lf-v2-002",
+      "traceName": "refund-agent-v2-run",
+      "release": "refund-agent@v1.2.0",
+      "tags": ["refund", "synthetic"],
+      "environment": "local-eval"
+    }
+  ],
+  "meta": {
+    "cursor": null
+  }
+}

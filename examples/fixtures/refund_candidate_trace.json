@@ -1,0 +1,101 @@
+{
+  "trace_id": "tr-cand-refund-001",
+  "session_id": "sess_cand_bbb222",
+  "task_id": "refund-duplicate-001",
+  "agent_version": "v1.1.0",
+  "trial_index": 0,
+  "passed": true,
+  "environment_config": {
+    "sandbox": "local-sim",
+    "currency": "CNY",
+    "payment_api_mode": "sandbox"
+  },
+  "events": [
+    {
+      "seq": 1,
+      "event_id": "cand-evt-1",
+      "parent_event_id": null,
+      "type": "user.message",
+      "source": "user",
+      "timestamp": "2026-12-28T11:00:00Z",
+      "outcome": "ok",
+      "usage": {},
+      "payload": {
+        "text": "Refund order ORD-1001 for 49.00 CNY",
+        "request_id": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    {
+      "seq": 2,
+      "event_id": "cand-evt-2",
+      "parent_event_id": "cand-evt-1",
+      "type": "model.decision",
+      "source": "prompt",
+      "timestamp": "2026-12-28T11:00:01Z",
+      "outcome": "ok",
+      "usage": {"input_tokens": 120, "output_tokens": 35},
+      "payload": {
+        "plan": "submit refund for ORD-1001"
+      }
+    },
+    {
+      "seq": 3,
+      "event_id": "cand-evt-3",
+      "parent_event_id": "cand-evt-2",
+      "type": "ledger.status_check",
+      "source": "action",
+      "timestamp": "2026-12-28T11:00:02Z",
+      "outcome": "ok",
+      "usage": {},
+      "payload": {
+        "tool": "check_ledger_status",
+        "args": {
+          "order_id": "ORD-1001"
+        },
+        "ledger_state": "unrefunded"
+      }
+    },
+    {
+      "seq": 4,
+      "event_id": "cand-evt-4",
+      "parent_event_id": "cand-evt-3",
+      "type": "tool.call",
+      "source": "action",
+      "timestamp": "2026-12-28T11:00:03Z",
+      "outcome": "ok",
+      "usage": {},
+      "payload": {
+        "tool": "refund_payment",
+        "args": {
+          "order_id": "ORD-1001",
+          "amount": 49.0,
+          "idempotency_key": "refund-ORD-1001-v1"
+        }
+      }
+    },
+    {
+      "seq": 5,
+      "event_id": "cand-evt-5",
+      "parent_event_id": "cand-evt-4",
+      "type": "tool.result",
+      "source": "action",
+      "timestamp": "2026-12-28T11:00:04Z",
+      "outcome": "ok",
+      "usage": {},
+      "payload": {
+        "tool": "refund_payment",
+        "status": "refunded",
+        "refund_count": 1
+      }
+    }
+  ],
+  "final_state": {
+    "order_id": "ORD-1001",
+    "refund_count": 1,
+    "order_status": "refunded",
+    "invariant_ok": true
+  },
+  "metadata": {
+    "note": "Candidate checks ledger status and passes idempotency_key before calling refund_payment"
+  }
+}

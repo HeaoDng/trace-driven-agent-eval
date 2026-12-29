@@ -1,0 +1,21 @@
+{
+  "baseline_version": "v1.0.0",
+  "candidate_version": "v1.1.0",
+  "items": [
+    {
+      "category": "context",
+      "target": "refund_policy_memory",
+      "summary": "Refresh trace-visible persistent refund policy memory reflected in agent context before the ledger-check step",
+      "before": {
+        "memory_version": "2025-01"
+      },
+      "after": {
+        "memory_version": "2026-06"
+      }
+    }
+  ],
+  "metadata": {
+    "scenario": "stale-refund-memory-as-context",
+    "fixture_note": "Synthetic fixture proving only rule behavior; does not evaluate memory retrieval correctness"
+  }
+}

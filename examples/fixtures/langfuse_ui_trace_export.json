@@ -1,0 +1,169 @@
+{
+  "trace": {
+    "id": "tr-lf-ui-refund-001",
+    "name": "refund-agent-run",
+    "timestamp": "2026-12-28T10:00:00.000Z",
+    "sessionId": "sess-lf-ui-001",
+    "userId": "usr-synthetic-01",
+    "release": "refund-agent@v1.1.0",
+    "version": "1.1.0",
+    "environment": "staging",
+    "tags": ["refund", "synthetic"],
+    "input": {
+      "message": "Refund order ORD-LF-1001 for alice@example.com",
+      "headers": {
+        "Authorization": "Bearer fake-langfuse-ui-token-123456"
+      }
+    },
+    "output": {
+      "reply": "Refund submitted once after ledger check.",
+      "order_id": "ORD-LF-1001",
+      "refund_count": 1
+    },
+    "metadata": {
+      "fixture_note": "Synthetic Langfuse UI trace download JSON proving only converter behavior."
+    }
+  },
+  "observations": [
+    {
+      "id": "obs-lf-ui-refund",
+      "traceId": "tr-lf-ui-refund-001",
+      "parentObservationId": "obs-lf-ui-root",
+      "type": "TOOL",
+      "name": "refund_payment",
+      "startTime": "2026-12-28T10:00:02.400Z",
+      "endTime": "2026-12-28T10:00:02.950Z",
+      "level": "DEFAULT",
+      "statusMessage": null,
+      "version": "1.1.0",
+      "input": {
+        "order_id": "ORD-LF-1001",
+        "amount": 49.0,
+        "idempotency_key": "idem-lf-ui-1001",
+        "api_key": "sk-fake-langfuse-ui-000000"
+      },
+      "output": {
+        "status": "refunded",
+        "refund_count": 1
+      },
+      "metadata": {
+        "tool_version": "2",
+        "customer_phone": "13800138000"
+      },
+      "latency": 0.55
+    },
+    {
+      "id": "obs-lf-ui-root",
+      "traceId": "tr-lf-ui-refund-001",
+      "parentObservationId": null,
+      "type": "SPAN",
+      "name": "agent-root",
+      "startTime": "2026-12-28T10:00:00.100Z",
+      "endTime": "2026-12-28T10:00:03.200Z",
+      "level": "DEFAULT",
+      "statusMessage": null,
+      "version": "1.1.0",
+      "input": {
+        "order_id": "ORD-LF-1001"
+      },
+      "output": {
+        "done": true
+      },
+      "metadata": {
+        "synthetic": true
+      }
+    },
+    {
+      "id": "obs-lf-ui-retry-warn",
+      "traceId": "tr-lf-ui-refund-001",
+      "parentObservationId": "obs-lf-ui-ledger",
+      "type": "EVENT",
+      "name": "ledger-check-retry",
+      "startTime": "2026-12-28T10:00:01.800Z",
+      "level": "ERROR",
+      "statusMessage": "transient read retry observed",
+      "version": "1.1.0",
+      "input": {
+        "attempt": 1
+      },
+      "output": {
+        "retrying": true
+      },
+      "metadata": {
+        "note": "ERROR level must not be used to infer Trace.passed"
+      }
+    },
+    {
+      "id": "obs-lf-ui-plan",
+      "traceId": "tr-lf-ui-refund-001",
+      "parentObservationId": "obs-lf-ui-root",
+      "type": "GENERATION",
+      "name": "plan-refund",
+      "startTime": "2026-12-28T10:00:00.500Z",
+      "endTime": "2026-12-28T10:00:01.200Z",
+      "completionStartTime": "2026-12-28T10:00:00.750Z",
+      "level": "DEFAULT",
+      "statusMessage": null,
+      "version": "1.1.0",
+      "model": "example-model-v1",
+      "modelParameters": {
+        "temperature": 0.0
+      },
+      "usageDetails": {
+        "input": 180,
+        "output": 42,
+        "total": 222
+      },
+      "costDetails": {
+        "input": 0.00018,
+        "output": 0.00012,
+        "total": 0.0003
+      },
+      "input": [
+        {
+          "role": "user",
+          "content": "Refund ORD-LF-1001; Authorization: Bearer fake-prompt-token-999999"
+        }
+      ],
+      "output": {
+        "role": "assistant",
+        "content": "Call check_ledger_status before refund_payment."
+      },
+      "metadata": {
+        "stage": "planning"
+      }
+    },
+    {
+      "id": "obs-lf-ui-ledger",
+      "traceId": "tr-lf-ui-refund-001",
+      "parentObservationId": "obs-lf-ui-root",
+      "type": "TOOL",
+      "name": "check_ledger_status",
+      "startTime": "2026-12-28T10:00:01.500Z",
+      "endTime": "2026-12-28T10:00:02.000Z",
+      "level": "DEFAULT",
+      "statusMessage": "ok",
+      "version": "1.1.0",
+      "input": {
+        "order_id": "ORD-LF-1001"
+      },
+      "output": {
+        "ledger_state": "unrefunded"
+      },
+      "metadata": {
+        "tool_version": "1"
+      }
+    }
+  ],
+  "scores": [
+    {
+      "id": "score-lf-ui-001",
+      "traceId": "tr-lf-ui-refund-001",
+      "observationId": "obs-lf-ui-root",
+      "name": "manual_review",
+      "value": 1,
+      "dataType": "BOOLEAN",
+      "comment": "synthetic score referencing 13912345678; must not infer Trace.passed"
+    }
+  ]
+}

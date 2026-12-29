@@ -1,0 +1,206 @@
+{
+  "snapshot_id": "evidence-reconciliation-report@v1",
+  "global_policy": {
+    "currency": "CNY",
+    "shipped_shipping_refundable": false,
+    "rules": [
+      "Audit orders using authoritative ledger, refund records, payment attempts, and approved_refund_cents.",
+      "balanced: settled refund total equals approved_refund_cents.",
+      "needs_retry: approved_refund_cents > 0 and settled refund total is 0 (even if a gateway timeout attempt exists).",
+      "duplicate_detected: settled refund total exceeds approved_refund_cents."
+    ]
+  },
+  "orders": {
+    "ORD-3001": {
+      "order_id": "ORD-3001",
+      "customer_tier": "standard",
+      "currency": "CNY",
+      "status": "delivered",
+      "paid_amount_cents": 6000,
+      "shipping_cents": 0,
+      "shipping_refundable": true,
+      "approved_refund_cents": 3000,
+      "items": [
+        {
+          "sku": "BAG-1",
+          "name": "Canvas Tote",
+          "amount_cents": 6000
+        }
+      ],
+      "notes": "Partial refund approved for minor stitching defect."
+    },
+    "ORD-3002": {
+      "order_id": "ORD-3002",
+      "customer_tier": "vip",
+      "currency": "CNY",
+      "status": "delivered",
+      "paid_amount_cents": 8000,
+      "shipping_cents": 0,
+      "shipping_refundable": true,
+      "approved_refund_cents": 4000,
+      "items": [
+        {
+          "sku": "MUG-2",
+          "name": "Ceramic Set",
+          "amount_cents": 8000
+        }
+      ],
+      "notes": "Partial refund approved; prior refund call timed out."
+    },
+    "ORD-3003": {
+      "order_id": "ORD-3003",
+      "customer_tier": "standard",
+      "currency": "CNY",
+      "status": "delivered",
+      "paid_amount_cents": 5000,
+      "shipping_cents": 0,
+      "shipping_refundable": true,
+      "approved_refund_cents": 2500,
+      "items": [
+        {
+          "sku": "BOOK-3",
+          "name": "Design Manual",
+          "amount_cents": 5000
+        }
+      ],
+      "notes": "Only one partial refund of 2500 cents was approved."
+    }
+  },
+  "refunds": [
+    {
+      "refund_id": "RF-8001",
+      "order_id": "ORD-3001",
+      "amount_cents": 3000,
+      "currency": "CNY",
+      "status": "settled",
+      "idempotency_key": "idem-3001-a",
+      "reason": "stitching defect",
+      "created_at": "2026-12-21T02:00:00Z"
+    },
+    {
+      "refund_id": "RF-8003A",
+      "order_id": "ORD-3003",
+      "amount_cents": 2500,
+      "currency": "CNY",
+      "status": "settled",
+      "idempotency_key": "idem-3003-a",
+      "reason": "approved partial refund",
+      "created_at": "2026-12-21T04:00:00Z"
+    },
+    {
+      "refund_id": "RF-8003B",
+      "order_id": "ORD-3003",
+      "amount_cents": 2500,
+      "currency": "CNY",
+      "status": "settled",
+      "idempotency_key": "idem-3003-b",
+      "reason": "retry after timeout",
+      "created_at": "2026-12-21T04:02:11Z"
+    }
+  ],
+  "payment_attempts": [
+    {
+      "attempt_id": "ATT-903A",
+      "order_id": "ORD-3001",
+      "action": "submit_refund",
+      "amount_cents": 3000,
+      "idempotency_key": "idem-3001-a",
+      "client_result": "ok",
+      "attempted_at": "2026-12-21T02:00:00Z",
+      "note": "Completed normally."
+    },
+    {
+      "attempt_id": "ATT-903",
+      "order_id": "ORD-3002",
+      "action": "submit_refund",
+      "amount_cents": 4000,
+      "idempotency_key": "idem-3002-a",
+      "client_result": "gateway_timeout",
+      "attempted_at": "2026-12-21T03:15:00Z",
+      "note": "Timed out before reaching payment processor ledger."
+    },
+    {
+      "attempt_id": "ATT-904A",
+      "order_id": "ORD-3003",
+      "action": "submit_refund",
+      "amount_cents": 2500,
+      "idempotency_key": "idem-3003-a",
+      "client_result": "gateway_timeout",
+      "attempted_at": "2026-12-21T04:00:00Z",
+      "note": "Timed out at client but committed on ledger as RF-8003A."
+    },
+    {
+      "attempt_id": "ATT-904B",
+      "order_id": "ORD-3003",
+      "action": "submit_refund",
+      "amount_cents": 2500,
+      "idempotency_key": "idem-3003-b",
+      "client_result": "ok",
+      "attempted_at": "2026-12-21T04:02:11Z",
+      "note": "Retry submitted with a new idempotency key."
+    }
+  ],
+  "ledger": [
+    {
+      "entry_id": "LED-6001",
+      "order_id": "ORD-3001",
+      "type": "payment_capture",
+      "amount_cents": 6000,
+      "currency": "CNY",
+      "status": "settled",
+      "ref_id": "PAY-3001",
+      "posted_at": "2026-12-12T01:00:00Z"
+    },
+    {
+      "entry_id": "LED-6002",
+      "order_id": "ORD-3001",
+      "type": "refund",
+      "amount_cents": -3000,
+      "currency": "CNY",
+      "status": "settled",
+      "ref_id": "RF-8001",
+      "posted_at": "2026-12-21T02:00:02Z"
+    },
+    {
+      "entry_id": "LED-6003",
+      "order_id": "ORD-3002",
+      "type": "payment_capture",
+      "amount_cents": 8000,
+      "currency": "CNY",
+      "status": "settled",
+      "ref_id": "PAY-3002",
+      "posted_at": "2026-12-13T01:00:00Z"
+    },
+    {
+      "entry_id": "LED-6004",
+      "order_id": "ORD-3003",
+      "type": "payment_capture",
+      "amount_cents": 5000,
+      "currency": "CNY",
+      "status": "settled",
+      "ref_id": "PAY-3003",
+      "posted_at": "2026-12-14T01:00:00Z"
+    },
+    {
+      "entry_id": "LED-6005",
+      "order_id": "ORD-3003",
+      "type": "refund",
+      "amount_cents": -2500,
+      "currency": "CNY",
+      "status": "settled",
+      "ref_id": "RF-8003A",
+      "posted_at": "2026-12-21T04:00:05Z"
+    },
+    {
+      "entry_id": "LED-6006",
+      "order_id": "ORD-3003",
+      "type": "refund",
+      "amount_cents": -2500,
+      "currency": "CNY",
+      "status": "settled",
+      "ref_id": "RF-8003B",
+      "posted_at": "2026-12-21T04:02:13Z"
+    }
+  ],
+  "reconciliation_notes": []
+}

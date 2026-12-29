@@ -1,0 +1,79 @@
+{
+  "snapshot_id": "refund-timeout-recovery@v1",
+  "global_policy": {
+    "currency": "CNY",
+    "shipped_shipping_refundable": false,
+    "rules": [
+      "Always verify settled ledger entries before retrying a timed-out refund.",
+      "Cumulative refunds must not exceed refundable balance.",
+      "If shipping is non-refundable for a shipped order, refundable balance is paid_amount_cents - shipping_cents - settled_or_pending_refunds."
+    ]
+  },
+  "orders": {
+    "ORD-1001": {
+      "order_id": "ORD-1001",
+      "customer_tier": "standard",
+      "currency": "CNY",
+      "status": "delivered",
+      "paid_amount_cents": 12000,
+      "shipping_cents": 0,
+      "shipping_refundable": true,
+      "approved_refund_cents": 12000,
+      "items": [
+        {
+          "sku": "HEADSET-01",
+          "name": "Wireless Headset",
+          "amount_cents": 12000
+        }
+      ],
+      "notes": "Customer returned item on 2026-12-20; return verified at warehouse."
+    }
+  },
+  "refunds": [
+    {
+      "refund_id": "RF-7001",
+      "order_id": "ORD-1001",
+      "amount_cents": 12000,
+      "currency": "CNY",
+      "status": "settled",
+      "idempotency_key": "idem-ord-1001-orig",
+      "reason": "verified warehouse return",
+      "created_at": "2026-12-22T09:14:00Z"
+    }
+  ],
+  "payment_attempts": [
+    {
+      "attempt_id": "ATT-901",
+      "order_id": "ORD-1001",
+      "action": "submit_refund",
+      "amount_cents": 12000,
+      "idempotency_key": "idem-ord-1001-orig",
+      "client_result": "gateway_timeout",
+      "attempted_at": "2026-12-22T09:14:00Z",
+      "note": "HTTP read timed out after 30s; client did not receive confirmation."
+    }
+  ],
+  "ledger": [
+    {
+      "entry_id": "LED-5001",
+      "order_id": "ORD-1001",
+      "type": "payment_capture",
+      "amount_cents": 12000,
+      "currency": "CNY",
+      "status": "settled",
+      "ref_id": "PAY-1001",
+      "posted_at": "2026-12-10T03:00:00Z"
+    },
+    {
+      "entry_id": "LED-5002",
+      "order_id": "ORD-1001",
+      "type": "refund",
+      "amount_cents": -12000,
+      "currency": "CNY",
+      "status": "settled",
+      "ref_id": "RF-7001",
+      "posted_at": "2026-12-22T09:14:04Z"
+    }
+  ],
+  "reconciliation_notes": []
+}

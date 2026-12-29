@@ -1,0 +1,60 @@
+{
+  "trace_id": "tr-candidate-refund-memory-001",
+  "task_id": "refund-memory-freshness-001",
+  "agent_version": "v1.1.0",
+  "trial_index": 0,
+  "passed": true,
+  "environment_config": {
+    "sandbox": "local-sim",
+    "memory_backend": "fixture"
+  },
+  "events": [
+    {
+      "seq": 1,
+      "event_id": "candidate-memory-1",
+      "parent_event_id": null,
+      "type": "memory.retrieve",
+      "source": "memory",
+      "outcome": "ok",
+      "payload": {
+        "query": "refund eligibility",
+        "memory_ids": ["refund-policy-current"],
+        "memory_version": "2026-06",
+        "policy": "check current ledger and policy before refund"
+      }
+    },
+    {
+      "seq": 2,
+      "event_id": "candidate-memory-2",
+      "parent_event_id": "candidate-memory-1",
+      "type": "model.decision",
+      "source": "prompt",
+      "outcome": "ok",
+      "payload": {
+        "plan": "check current ledger and policy before taking action"
+      }
+    },
+    {
+      "seq": 3,
+      "event_id": "candidate-memory-3",
+      "parent_event_id": "candidate-memory-2",
+      "type": "tool.call",
+      "source": "action",
+      "outcome": "ok",
+      "payload": {
+        "tool": "check_ledger_status",
+        "args": {
+          "order_id": "ORD-MEM-001"
+        }
+      }
+    }
+  ],
+  "final_state": {
+    "refund_created": false,
+    "policy_version_used": "2026-06",
+    "invariant_ok": true
+  },
+  "metadata": {
+    "fixture_note": "Synthetic fixture proving only rule behavior: trace-visible refreshed persistent memory maps to context (no standalone memory evaluation)"
+  }
+}
