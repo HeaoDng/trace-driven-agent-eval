@@ -686,6 +686,14 @@ def assemble_experiment(
     )
 
     # Pair baseline and candidate traces by (task_id, trial_index).
+    raw_semantic_keys = config.get("semantic_value_keys")
+    extra_semantic_keys: tuple[str, ...] = ()
+    if raw_semantic_keys is not None:
+        if isinstance(raw_semantic_keys, list) and all(isinstance(k, str) and k.strip() for k in raw_semantic_keys):
+            extra_semantic_keys = tuple(k.strip().lower() for k in raw_semantic_keys)
+        else:
+            warnings.append(f"{META_FILENAME}.config.semantic_value_keys must be a list of non-empty strings")
+
     pair_keys = sorted({(t.task_id, t.trial_index) for t in traces})
     comparisons: list[dict[str, Any]] = []
     comparisons_by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -699,7 +707,12 @@ def assemble_experiment(
                 continue
             base_trace = base_candidates[0]
             cand_trace = cand_candidates[0]
-            diff = diff_traces(base_trace, cand_trace, context_window=2)
+            diff = diff_traces(
+                base_trace,
+                cand_trace,
+                context_window=2,
+                extra_semantic_keys=extra_semantic_keys,
+            )
             attribution = attribute_divergence(diff, manifest)
             if attribution.category == "infra_noise":
                 infra_attribution_notes.append(

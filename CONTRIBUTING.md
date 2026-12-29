@@ -23,7 +23,9 @@ node --check src/trace_attribution/web/app.js
 
 ## 新增任务
 
-真实任务定义位于 `examples/live_harness/tasks.py`，环境快照位于 `examples/live_harness/snapshots/`。
+默认退款示例套件入口为 `examples/live_harness/suite.py`，它封装 `examples/live_harness/tasks.py` 与环境快照 `examples/live_harness/snapshots/`（保留 `tasks.py` 原始字节不变，以确保历史 2026-12-28 正式运行与冒烟记录的 `grader_code_sha256` 校验不受影响）。历史事件重建逻辑位于 `examples/live_harness/refund_reconstruct.py`，新套件无需实现该逻辑。
+
+接入其他业务 Agent 时，不需要修改 `src/trace_attribution/`，按 `src/trace_attribution/task_suite.py` 协议新建独立的套件模块，并通过 `--tasks-file` 传入 `live_runner.py` 和 `regrade.py` 即可。
 
 新增任务需要提供输入、初始状态、数据划分、预期断言与可审计证据。涉及写操作时，断言应检查最终业务状态、重复操作和任务要求中的用户回复。
 

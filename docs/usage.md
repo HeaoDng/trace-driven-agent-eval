@@ -15,7 +15,7 @@ trace-attribution demo --output-dir out/demo-evalset --json
 trace-attribution compare --baseline examples/fixtures/refund_baseline_trace.json --candidate examples/fixtures/refund_candidate_trace.json --manifest examples/fixtures/refund_change_manifest.json --baseline-runs examples/fixtures/refund_baseline_runs.jsonl --candidate-runs examples/fixtures/refund_candidate_runs.jsonl --json
 ```
 
-`compare` 的两条 Trace 为必填项。`--manifest` 提供版本改动清单，`--baseline-runs` 与 `--candidate-runs` 提供多任务、多轮判分结果。`--context-window` 控制首次分叉附近保留的事件数量，默认值为 2。
+`compare` 的两条 Trace 为必填项。`--manifest` 提供版本改动清单，`--baseline-runs` 与 `--candidate-runs` 提供多任务、多轮判分结果。`--context-window` 控制首次分叉附近保留的事件数量，默认值为 2。`--semantic-keys` 可传入逗号分隔的业务键名（如 `ticket_id,pr_number`），避免这些字段的值在归一化时被当作随机 UUID 或会话标识替换（默认内置通用键为 `idempotency_key`、`task_id`、`case_id`）；`promote` 子命令同样支持 `--semantic-keys`。
 
 独立检查运行结果可以使用以下命令。
 
@@ -86,7 +86,7 @@ trace-attribution import-langfuse --input examples/fixtures/langfuse_ui_trace_ex
 | `DSH_ENTRY` | 可选，Harness JavaScript 入口路径 |
 | `DSH_CMD` | 可选，覆盖 Harness 启动命令 |
 
-运行器为每次调用创建独立工作目录与 `DSH_HOME`，挂载仓库中的退款 MCP 服务。模型由服务商执行，工具操作作用于本地受控订单与账务状态。
+运行器为每次调用创建独立工作目录与 `DSH_HOME`，按任务套件中的可选 `MCP_SERVER` 配置挂载 stdio MCP 服务（不配置则按无工具任务运行）。默认套件 [suite.py](../examples/live_harness/suite.py) 封装仓库中的退款示例 [tasks.py](../examples/live_harness/tasks.py) 与本地受控退款 MCP 服务。
 
 ```powershell
 $env:OPENROUTER_API_KEY = "<your-openrouter-api-key>"
@@ -94,7 +94,13 @@ $env:DSH_EXE = "<path-to-dsh-executable>"
 python -m trace_attribution.live_runner --output-dir out/live/my-refund-exp --tasks refund-timeout-recovery,partial-refund-cap,evidence-reconciliation-report --versions baseline,candidate --trials 2 --model nvidia/nemotron-3.5-super-vl:free --max-tokens 4096 --timeout-seconds 180
 ```
 
-`--tasks` 接受逗号分隔的任务 ID，任务定义位于 [tasks.py](../examples/live_harness/tasks.py)。仅检查运行器配置可以执行以下命令。
+接入其他业务套件时，通过 `--tasks-file` 指定自定义 Python 模块路径（接口约定见 [架构与数据约定](architecture.md#自定义任务套件约定)）：
+
+```powershell
+python -m trace_attribution.live_runner --tasks-file path\to\my_suite.py --output-dir out/live/my-custom-exp --trials 2 --model nvidia/nemotron-3.5-super-vl:free
+```
+
+`--tasks` 接受逗号分隔的任务 ID。仅检查运行器与 MCP overlay 配置可以执行以下命令（同样支持 `--tasks-file`）。
 
 ```bash
 python -m trace_attribution.live_runner --output-dir out/live/config-check --dry-run-config
@@ -118,7 +124,7 @@ python -m trace_attribution.live_runner --output-dir out/live/config-check --dry
 python -m trace_attribution.live_runner --output-dir out/live/my-refund-exp --trials 3 --resume
 ```
 
-续跑会继承省略的原实验参数，并校验版本、任务与运行配置。已记录的成功、失败和基础设施错误槽位全部保留，仅补齐缺失或新增轮次。已完整的实验执行续跑时可以零模型调用结束。
+续跑会继承省略的原实验参数，并校验版本、任务与运行配置；如果 `experiment.meta.json` 的 `config` 记录了 `suite_name`、`suite_sha256`、`mcp_server_name` 或 `semantic_value_keys`，也会一并校验一致性（缺失这些字段的历史实验仍可兼容续跑）。已记录的成功、失败和基础设施错误槽位全部保留，仅补齐缺失或新增轮次。已完整的实验执行续跑时可以零模型调用结束。
 
 ### 输出目录
 
@@ -141,7 +147,7 @@ out/live/my-refund-exp/
 trace-attribution assemble --experiment-dir out/live/my-refund-exp --write --strict --json
 ```
 
-`assemble` 从实验元数据、Trace 与改动清单生成汇总。默认只读，`--write` 将汇总写入 `experiment.json`。`--strict` 在门禁失败时返回退出码 1。
+`assemble` 从实验元数据、Trace 与改动清单生成汇总，并自动读取 `experiment.meta.json` 中的 `config.semantic_value_keys` 传给 `diff_traces`。默认只读，`--write` 将汇总写入 `experiment.json`。`--strict` 在门禁失败时返回退出码 1。
 
 实验级门禁会检查配置中的任务、版本和轮次是否齐全。缺失、重复、越界运行、未知判分、未完成状态或基础设施错误均会阻断完整性检查。
 
@@ -150,11 +156,12 @@ trace-attribution assemble --experiment-dir out/live/my-refund-exp --write --str
 ```bash
 python -m trace_attribution.regrade --experiment-dir out/live/my-refund-exp --json
 python -m trace_attribution.regrade --experiment-dir out/live/my-refund-exp --write --json
+python -m trace_attribution.regrade --experiment-dir out/live/my-custom-exp --tasks-file path/to/my_suite.py --json
 ```
 
-重判通过保存的证据调用当前确定性判分器，模型调用与网络访问均为零。默认输出 dry-run 差异，`--write` 更新当前判分并追加 `metadata.grading_history` 与修订日志。
+重判通过保存的证据调用对应任务套件中的确定性判分器，模型调用与网络访问均为零。默认输出 dry-run 差异，`--write` 更新当前判分、追加 `metadata.grading_history` 与修订日志，并在 `config` 中已记录 `suite_name`/`suite_sha256` 时同步更新。
 
-优先使用独立 `evidence/` 文件。早期缺少独立证据的记录，会依据初始快照和工具事件重建，来源标记为 `reconstructed_from_trace_events`。基础设施错误继续保留失败状态。
+标准路径依赖独立 `evidence/<trace-id>.json` 文件（`independent_runtime_audit`）。缺少独立证据时默认返回 `ungradable`；只有传入套件显式提供历史兼容函数 `reconstruct_evidence_from_trace`（如默认退款套件）时，才尝试从初始快照和工具事件重建，来源标记为 `reconstructed_from_trace_events`。基础设施错误继续保留失败状态。
 
 重判与运行器使用共享实验锁。写入过程采用临时文件、逐文件原子替换与可恢复失败回滚，多文件断电一致性仍需要额外存储机制支持。
 
@@ -170,7 +177,7 @@ trace-attribution promote --baseline examples/fixtures/refund_baseline_trace.jso
 trace-attribution assemble --experiment-dir out/live/my-refund-exp --promote --evalset-dir out/evalset --strict --json
 ```
 
-晋升要求 baseline 存在失败、candidate 所有轮次通过、规则归因满足类别及阈值约束，并通过回归门禁。实验级晋升还要求完整运行矩阵。`--threshold` 默认值为 `0.7`。追加记录保留版本、证据、脱敏输入和摘要信息，历史版本可通过哈希链校验。
+晋升要求 baseline 存在失败、candidate 所有轮次通过、规则归因满足类别及阈值约束，并通过回归门禁。实验级晋升还要求完整运行组合。`--threshold` 默认值为 `0.7`。追加记录保留版本、证据、脱敏输入与摘要信息，可通过样本摘要、`revision_digest` 和整数 `parent_revision` 校验完整性。
 
 ## 本地 Web
 

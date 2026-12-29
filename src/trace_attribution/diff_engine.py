@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from .schema import Event, EventDiff, FirstDivergence, Trace, TraceDiff
@@ -57,12 +58,17 @@ def normalize_string(value: str, *, normalize_uuids: bool = True) -> str:
 _SEMANTIC_VALUE_KEYS: frozenset[str] = frozenset(
     {
         "idempotency_key",
-        "order_id",
-        "refund_id",
         "task_id",
         "case_id",
     }
 )
+
+
+def _resolve_semantic_keys(extra_semantic_keys: Iterable[str] | None = None) -> frozenset[str]:
+    if not extra_semantic_keys:
+        return _SEMANTIC_VALUE_KEYS
+    extra = {str(k).strip().lower() for k in extra_semantic_keys if str(k).strip()}
+    return _SEMANTIC_VALUE_KEYS | extra if extra else _SEMANTIC_VALUE_KEYS
 
 
 def normalize_value(
@@ -70,11 +76,16 @@ def normalize_value(
     *,
     volatile_keys: frozenset[str] = DEFAULT_VOLATILE_KEYS,
     normalize_uuids: bool = True,
+    extra_semantic_keys: Iterable[str] | None = None,
+    _semantic_keys: frozenset[str] | None = None,
     _key_name: str = "",
 ) -> Any:
     """Recursively drop volatile metadata keys and normalize UUID/timestamp literals."""
+    active_semantic = (
+        _semantic_keys if _semantic_keys is not None else _resolve_semantic_keys(extra_semantic_keys)
+    )
     if isinstance(value, str):
-        if _key_name in _SEMANTIC_VALUE_KEYS:
+        if _key_name in active_semantic:
             return value
         return normalize_string(value, normalize_uuids=normalize_uuids)
     if isinstance(value, list):
@@ -83,6 +94,7 @@ def normalize_value(
                 item,
                 volatile_keys=volatile_keys,
                 normalize_uuids=normalize_uuids,
+                _semantic_keys=active_semantic,
                 _key_name=_key_name,
             )
             for item in value
@@ -97,6 +109,7 @@ def normalize_value(
                 value[key],
                 volatile_keys=volatile_keys,
                 normalize_uuids=normalize_uuids,
+                _semantic_keys=active_semantic,
                 _key_name=key_str.lower(),
             )
         return result
@@ -148,6 +161,7 @@ def normalize_event(
     *,
     volatile_keys: frozenset[str] = DEFAULT_VOLATILE_KEYS,
     normalize_uuids: bool = True,
+    extra_semantic_keys: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     return {
         "type": event.type,
@@ -157,6 +171,7 @@ def normalize_event(
             _strip_structural_payload_metadata(event),
             volatile_keys=volatile_keys,
             normalize_uuids=normalize_uuids,
+            extra_semantic_keys=extra_semantic_keys,
         ),
     }
 
@@ -335,19 +350,31 @@ def diff_traces(
     context_window: int = 2,
     volatile_keys: frozenset[str] = DEFAULT_VOLATILE_KEYS,
     normalize_uuids: bool = True,
+    extra_semantic_keys: Iterable[str] | None = None,
 ) -> TraceDiff:
     """Compare baseline and candidate traces and identify the first divergence."""
+    active_semantic = _resolve_semantic_keys(extra_semantic_keys)
     base_events = sorted(baseline.events, key=lambda e: e.seq)
     cand_events = sorted(candidate.events, key=lambda e: e.seq)
     base_parent_refs = _parent_index_refs(base_events)
     cand_parent_refs = _parent_index_refs(cand_events)
 
     base_norm = [
-        normalize_event(e, volatile_keys=volatile_keys, normalize_uuids=normalize_uuids)
+        normalize_event(
+            e,
+            volatile_keys=volatile_keys,
+            normalize_uuids=normalize_uuids,
+            extra_semantic_keys=active_semantic,
+        )
         for e in base_events
     ]
     cand_norm = [
-        normalize_event(e, volatile_keys=volatile_keys, normalize_uuids=normalize_uuids)
+        normalize_event(
+            e,
+            volatile_keys=volatile_keys,
+            normalize_uuids=normalize_uuids,
+            extra_semantic_keys=active_semantic,
+        )
         for e in cand_events
     ]
 
@@ -530,12 +557,32 @@ def diff_traces(
                 )
 
     env_diffs = diff_mappings(
-        normalize_value(baseline.environment_config, volatile_keys=volatile_keys, normalize_uuids=normalize_uuids),
-        normalize_value(candidate.environment_config, volatile_keys=volatile_keys, normalize_uuids=normalize_uuids),
+        normalize_value(
+            baseline.environment_config,
+            volatile_keys=volatile_keys,
+            normalize_uuids=normalize_uuids,
+            _semantic_keys=active_semantic,
+        ),
+        normalize_value(
+            candidate.environment_config,
+            volatile_keys=volatile_keys,
+            normalize_uuids=normalize_uuids,
+            _semantic_keys=active_semantic,
+        ),
     )
     final_diffs = diff_mappings(
-        normalize_value(baseline.final_state, volatile_keys=volatile_keys, normalize_uuids=normalize_uuids),
-        normalize_value(candidate.final_state, volatile_keys=volatile_keys, normalize_uuids=normalize_uuids),
+        normalize_value(
+            baseline.final_state,
+            volatile_keys=volatile_keys,
+            normalize_uuids=normalize_uuids,
+            _semantic_keys=active_semantic,
+        ),
+        normalize_value(
+            candidate.final_state,
+            volatile_keys=volatile_keys,
+            normalize_uuids=normalize_uuids,
+            _semantic_keys=active_semantic,
+        ),
     )
 
     first_div: FirstDivergence | None = None

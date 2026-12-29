@@ -14,7 +14,7 @@ flowchart TD
     H --> I[多轮指标与跨任务门禁]
     G --> J[晋升资格检查]
     I --> J
-    J --> K[脱敏与哈希链追加]
+    J --> K[脱敏与摘要校验追加]
     C --> L[实验汇总 / Web]
     G --> L
     I --> L
@@ -28,12 +28,13 @@ flowchart TD
 | `io.py` | JSON / JSONL 读写、BOM 兼容、凭证和常见个人信息脱敏 |
 | `langfuse_adapter.py` | 将本地 Langfuse 导出转换为统一 Trace |
 | `agent_adapter.py` | 将 Codex CLI JSON/JSONL 转换为统一 Trace，并复用 `langfuse_adapter.py` 处理 Langfuse 导出 |
-| `diff_engine.py` | 归一化、事件对齐、父子关系比较及首次分叉定位 |
+| `diff_engine.py` | 归一化（支持 `extra_semantic_keys`）、事件对齐、父子关系比较及首次分叉定位 |
 | `attributor.py` | 类别信号、改动清单匹配、排序及证据输出 |
 | `metrics.py` | 多轮结果汇总、任务比较、回归门禁 |
 | `evalset_manager.py` | 晋升条件、记录摘要、追加式评测集与完整性检查 |
-| `live_runner.py` | 调用 Harness、隔离沙箱、采集事件和独立证据 |
-| `regrade.py` | 保存证据的离线重判、评分历史及修订写入 |
+| `task_suite.py` | 通用任务套件加载、契约校验、`McpServerConfig`、通用终态摘要与元数据提取 |
+| `live_runner.py` | 调用 Harness、隔离沙箱、按套件挂载可选 MCP、采集事件和独立证据 |
+| `regrade.py` | 基于独立证据的离线重判、评分历史及修订写入 |
 | `experiments.py` | 实验目录装配、完整性检查与展示数据 |
 | `langfuse_live.py` | OTLP 映射、scores 同步、回读及提交状态处理 |
 | `web_server.py` / `web/` | loopback 只读 HTTP 服务与前端 |
@@ -85,9 +86,36 @@ flowchart TD
 
 该示例说明字段格式。完整合成清单位于 [refund_change_manifest.json](../examples/fixtures/refund_change_manifest.json)，真实任务的清单由任务套件提供。
 
+## 自定义任务套件约定
+
+`src/trace_attribution/` 不绑定具体业务领域。运行器与离线重判通过 [task_suite.py](../src/trace_attribution/task_suite.py) 加载 Python 套件模块（`--tasks-file`），未传时默认加载 [examples/live_harness/suite.py](../examples/live_harness/suite.py)。
+
+### 必填导出（运行器模式）
+
+- `BASELINE_VERSION`、`CANDIDATE_VERSION`：两个不同的非空字符串。
+- `PROMPT_VERSIONS`、`AGENT_VERSIONS`：包含 `"baseline"` 与 `"candidate"` 键的字典，且 `AGENT_VERSIONS` 与上述版本常量一致。
+- `build_change_manifest(harness_version)`：返回符合 `ChangeManifest` 结构的字典。
+- `TASKS`：非空任务序列，每个任务提供 `id`、`title`、`description`、`split`、`load_snapshot()`、`grader(final_state, tool_audit, final_response)`。
+- `TASKS_BY_ID`：与 `TASKS` 严格一致的 `{task.id: task}` 映射。
+
+仅用于离线重判（`regrade.py --tasks-file`）时，只需要导出 `TASKS_BY_ID`（每项含 `id`、`load_snapshot()`、`grader`）。
+
+### 可选导出（缺省时走通用默认值）
+
+| 导出 | 默认行为 |
+| --- | --- |
+| `MCP_SERVER`（`McpServerConfig`、`dict` 或 `None`） | `None`，不挂载 MCP 服务，按无工具任务运行 |
+| `DEFAULT_TITLE` | 使用通用默认标题 |
+| `GRADER_VERSION` / `GRADER_REVISION` / `GRADER_SOURCE` | 默认 `"unknown"` / 文件名 |
+| `grader_code_sha256()` | 自动计算套件文件 LF 归一化 SHA-256 |
+| `summarize_final_state(state)` | 使用 `default_summarize_final_state`，保留 `snapshot_id`、标量顶层字段与 `collection_counts` |
+| `SEMANTIC_VALUE_KEYS` | 空元组；声明后在 `diff_engine` 归一化时保留原值，避免被 UUID/会话正则替换 |
+
+示例退款套件通过 [examples/live_harness/suite.py](../examples/live_harness/suite.py) 封装 [tasks.py](../examples/live_harness/tasks.py)（保持 `tasks.py` 原始字节不变，避免破坏 2026-12-28 正式实验与冒烟记录上的 `grader_code_sha256`）。`experiment.meta.json` 会记录 `suite_name`、`suite_sha256`、`mcp_server_name` 和 `semantic_value_keys`，供 `assemble` 读取语义键与 `--resume` 校验一致性；缺失这些字段的历史实验仍可兼容读取。
+
 ## 首次分叉
 
-比较器先处理时间戳、随机标识等易变字段，再结合事件类型、来源与工具名称进行序列对齐，检查内容和父子拓扑。
+比较器先处理时间戳、随机标识等易变字段，再结合事件类型、来源与工具名称进行序列对齐，检查内容和父子拓扑。默认保留原值的通用语义键为 `idempotency_key`、`task_id`、`case_id`；业务 ID 可通过套件 `SEMANTIC_VALUE_KEYS` 或 CLI `--semantic-keys` 传入。
 
 `first_divergence` 是归一化与对齐后的首个事件差异。后续事件仍可能包含更直接的业务失败证据，需要结合完整差异、断言和最终状态分析。
 
@@ -139,21 +167,21 @@ memory / experience 在当前范围内统一作为 `context` 处理，系统评�
 4. 回归门禁通过，实验级操作还要求运行矩阵完整。
 5. 已有评测集完整性校验通过。
 
-样本会在脱敏后生成摘要并追加为新修订。记录通过前序摘要形成 SHA-256 哈希链。重复提交及后续修订由样本标识和摘要处理，加载时可以取有效的最新修订。
+样本会在脱敏后生成摘要并追加为新修订。每次修订计算样本 SHA-256 摘要，并按排序后的 `(case_id, digest)` 生成当前修订的 `revision_digest`，通过整数 `parent_revision` 串联修订历史（不把上一版 `revision_digest` 纳入下一版哈希计算）。重复提交及后续修订由样本标识和摘要处理，加载时可以取有效的最新修订。
 
-这套机制支持行为回归样本沉淀。因果验证状态随记录保留，后续可补充反事实或消融证据。哈希链的可信范围取决于历史锚点，完整历史重写需要独立可信存储协助检测。
+这套机制支持行为回归样本沉淀。因果验证状态随记录保留，后续可补充反事实或消融证据。摘要校验的可信范围取决于历史锚点，完整历史重写需要独立可信存储协助检测。
 
 ## 证据与评分修订
 
 真实运行优先采集独立 `final_state` 和 `tool_audit`，并保存来源摘要。任务断言同时检查业务状态与任务要求中的回复内容。
 
-离线重判读取保存的证据并调用指定判分器，更新当前结果时追加历史记录。`grader_version`、代码哈希和 `evidence_source` 用于解释一次结果为什么变化。
+离线重判的标准输入为 `evidence/<trace-id>.json`（`independent_runtime_audit`），校验摘要后调用对应判分器，更新当前结果时追加历史记录。缺少独立证据的记录默认返回 `ungradable`；仅当传入套件显式提供历史兼容钩子 `reconstruct_evidence_from_trace`（如退款示例 [refund_reconstruct.py](../examples/live_harness/refund_reconstruct.py)）时，才尝试从事件重建并核对终态。新业务套件无需实现事件重建。
 
-实验评分可以变化，原始执行行为仍由对应会话事件与独立证据追溯。早期缺失独立证据的记录会显式标记为重建来源。
+`grader_version`、代码哈希和 `evidence_source` 用于解释一次结果为什么变化。实验元数据中若包含 `suite_name` 与 `suite_sha256`，重判写入时会一并更新。
 
 ## 当前扩展边界
 
-- 新 Agent 的 Trace 接入可以复用统一数据结构，适配器负责事件语义与父子关系映射。
-- 当前任务断言针对退款受控场景，新增业务需要配套环境快照、结果断言与失败证据。
+- 新业务 Agent 可直接实现独立任务套件模块并通过 `--tasks-file` 接入运行器、重判与 diff 语义键配置，无需修改 `src/trace_attribution/`；外部 Trace 也可复用统一数据结构和适配器。
+- 当前未内置通用配置化断言库（如 YAML 断言模板），任务判分仍由套件中的 Python 函数实现。
 - 当前归因使用规则与声明的改动清单，消融实验调度仍需另行接入。
 - 本地 Web 运行于 loopback 地址，实验数据与云端凭证由 CLI 侧读取和管理。

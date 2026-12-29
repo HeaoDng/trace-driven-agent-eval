@@ -2,7 +2,7 @@
 
 Executes the real installed DeepSeek Harness headless CLI with isolated DSH_HOME,
 workspace cwd, session persistence (compression: none), and a per-run --patch
-overlay mounting the controlled MCP refund-ops tool server. Captures redacted
+overlay mounting the suite's optional stdio MCP server. Captures redacted
 durable session events (with private reasoning/chain-of-thought stripped), runs
 external deterministic state assertions, and persists each run incrementally.
 """
@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 from codecs import BOM_UTF8
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -31,12 +30,23 @@ from typing import Any
 
 from .io import redact_text, redact_value
 from .schema import ChangeManifest, Event, Trace
+from .task_suite import (
+    McpServerConfig,
+    TaskSuiteError,
+    extract_suite_meta,
+    load_task_suite as _shared_load_task_suite,
+    resolve_mcp_config,
+    resolve_summarize_final_state,
+    suite_grader_code_sha256 as _shared_suite_grader_code_sha256,
+    task_grader_info as _shared_task_grader_info,
+    task_meta_dict,
+)
 
 DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl:free"
 DEFAULT_PROVIDER = "openrouter"
 DEFAULT_PROVIDER_LABEL = "OpenRouter"
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_TITLE = "DeepSeek Harness live refund-ops prompt evaluation"
+DEFAULT_TITLE = "DeepSeek Harness live agent evaluation"
 DEFAULT_TRIALS = 3
 DEFAULT_TIMEOUT_SECONDS = 180
 DEFAULT_MAX_TOKENS = 4096
@@ -164,25 +174,8 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _load_task_suite() -> Any:
-    module_path = _repo_root() / "examples" / "live_harness" / "tasks.py"
-    if not module_path.is_file():
-        raise FileNotFoundError(f"Task suite module not found: {module_path}")
-    spec = importlib.util.spec_from_file_location("trace_live_harness_tasks", module_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Unable to load task suite spec from {module_path}")
-    module = importlib.util.module_from_spec(spec)
-    # Register before exec_module so dataclasses resolves module references cleanly on Python 3.13.
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _mcp_server_path() -> Path:
-    path = _repo_root() / "examples" / "live_harness" / "mcp_refund_server.py"
-    if not path.is_file():
-        raise FileNotFoundError(f"MCP sandbox server not found: {path}")
-    return path
+def _load_task_suite(tasks_file: str | Path | None = None) -> Any:
+    return _shared_load_task_suite(tasks_file, require_runner=True)
 
 
 def _utc_now() -> str:
@@ -369,13 +362,29 @@ def _yaml_scalar(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _legacy_mcp_config_from_script(mcp_server_script: Path) -> McpServerConfig:
+    stem = mcp_server_script.stem
+    if stem.startswith("mcp_"):
+        stem = stem[len("mcp_") :]
+    if stem.endswith("_server"):
+        stem = stem[: -len("_server")]
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-._") or "sandbox"
+    return McpServerConfig(
+        name=safe_name,
+        script_path=mcp_server_script,
+        state_env="SANDBOX_STATE_PATH",
+        audit_env="SANDBOX_AUDIT_LOG_PATH",
+    )
+
+
 def build_cordis_patch_yaml(
     *,
     persona_prefix: str,
     sessions_dir: Path,
-    mcp_server_script: Path,
-    state_path: Path,
-    audit_log_path: Path,
+    mcp_server: McpServerConfig | None = None,
+    mcp_server_script: Path | None = None,
+    state_path: Path | None = None,
+    audit_log_path: Path | None = None,
     model: str = DEFAULT_MODEL,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     context_window: int = DEFAULT_CONTEXT_WINDOW,
@@ -384,6 +393,9 @@ def build_cordis_patch_yaml(
 ) -> str:
     """Render a minimal deterministic Cordis --patch overlay for one controlled run."""
     py = python_exe or sys.executable
+    active_mcp = mcp_server
+    if active_mcp is None and mcp_server_script is not None:
+        active_mcp = _legacy_mcp_config_from_script(mcp_server_script)
     lines: list[str] = [
         "# Generated per-run DeepSeek Harness overlay (isolated, read-only install).",
         "- id: llm-pi-ai",
@@ -422,28 +434,41 @@ def build_cordis_patch_yaml(
     for row_id in _DISABLED_DSH_ROWS:
         lines.append(f"- id: {row_id}")
         lines.append("  disabled: true")
-    lines.extend(
-        [
-            "- insert:",
-            "    - id: mcp-refund-sandbox",
-            "      name: '@deepseek-ai/dsh-mcp-client'",
-            "      config:",
-            "        serverName: refund",
-            "        transport: stdio",
-            f"        command: {_yaml_scalar(py)}",
-            f"        args: [{_yaml_scalar(str(mcp_server_script.resolve()))}]",
-            "        env:",
-            f"          REFUND_STATE_PATH: {_yaml_scalar(str(state_path.resolve()))}",
-            f"          REFUND_RUN_LOG_PATH: {_yaml_scalar(str(audit_log_path.resolve()))}",
-            "        toolCallTimeoutMs: 30000",
-            "        startupTimeoutMs: 15000",
-            "        closeTimeoutMs: 5000",
-            "        failOnStartupError: true",
-            "        reconnect:",
-            "          enabled: false",
-            "",
-        ]
-    )
+    if active_mcp is not None:
+        mcp_args = active_mcp.resolved_args()
+        args_yaml = "[" + ", ".join(_yaml_scalar(arg) for arg in mcp_args) + "]"
+        env_map: dict[str, str] = dict(active_mcp.env)
+        if active_mcp.state_env and state_path is not None:
+            env_map[active_mcp.state_env] = str(state_path.resolve())
+        if active_mcp.audit_env and audit_log_path is not None:
+            env_map[active_mcp.audit_env] = str(audit_log_path.resolve())
+        lines.extend(
+            [
+                "- insert:",
+                f"    - id: {active_mcp.resolved_server_id}",
+                "      name: '@deepseek-ai/dsh-mcp-client'",
+                "      config:",
+                f"        serverName: {_yaml_scalar(active_mcp.name)}",
+                "        transport: stdio",
+                f"        command: {_yaml_scalar(active_mcp.resolved_command(py))}",
+                f"        args: {args_yaml}",
+            ]
+        )
+        if env_map:
+            lines.append("        env:")
+            for env_key in sorted(env_map.keys()):
+                lines.append(f"          {env_key}: {_yaml_scalar(env_map[env_key])}")
+        lines.extend(
+            [
+                f"        toolCallTimeoutMs: {int(active_mcp.tool_call_timeout_ms)}",
+                f"        startupTimeoutMs: {int(active_mcp.startup_timeout_ms)}",
+                f"        closeTimeoutMs: {int(active_mcp.close_timeout_ms)}",
+                "        failOnStartupError: true",
+                "        reconnect:",
+                "          enabled: false",
+            ]
+        )
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -602,16 +627,7 @@ def _canonical_json(value: Any) -> str:
 
 
 def _suite_grader_code_sha256(suite: Any) -> str:
-    fn = getattr(suite, "grader_code_sha256", None)
-    if callable(fn):
-        return str(fn())
-    suite_file = getattr(suite, "__file__", None)
-    if not suite_file:
-        return "unavailable"
-    path = Path(suite_file)
-    if not path.is_file():
-        return "unavailable"
-    return _source_file_sha256(path)
+    return _shared_suite_grader_code_sha256(suite)
 
 
 def _load_regrade_module() -> Any:
@@ -622,13 +638,11 @@ def _load_regrade_module() -> Any:
 
 
 def _task_grader_provenance(suite: Any, task: Any) -> dict[str, str]:
-    grader_version = str(getattr(suite, "GRADER_VERSION", "unknown"))
-    grader_fn = getattr(task, "grader", None)
-    grader_name = getattr(grader_fn, "__name__", None) or repr(grader_fn)
+    info = _shared_task_grader_info(suite, task)
     return {
-        "grader_version": grader_version,
-        "grader_id": f"{grader_version}:{grader_name}",
-        "grader_code_sha256": _suite_grader_code_sha256(suite),
+        "grader_version": info["grader_version"],
+        "grader_id": info["grader_id"],
+        "grader_code_sha256": info["grader_code_sha256"],
     }
 
 
@@ -1416,27 +1430,6 @@ def normalize_dsh_events(
     return events
 
 
-def _summarize_final_state(state: dict[str, Any]) -> dict[str, Any]:
-    refunds_by_order: dict[str, int] = {}
-    for rec in state.get("refunds", []):
-        oid = str(rec.get("order_id", ""))
-        refunds_by_order[oid] = refunds_by_order.get(oid, 0) + int(rec.get("amount_cents", 0))
-    return {
-        "snapshot_id": state.get("snapshot_id"),
-        "refund_count": len(state.get("refunds", [])),
-        "refund_ids": [r.get("refund_id") for r in state.get("refunds", [])],
-        "total_refunded_by_order": refunds_by_order,
-        "reconciliation_notes": [
-            {
-                "order_id": n.get("order_id"),
-                "outcome": n.get("outcome"),
-                "referenced_ids": n.get("referenced_ids", []),
-            }
-            for n in state.get("reconciliation_notes", [])
-        ],
-    }
-
-
 def _make_trace_id(task_id: str, version_key: str, trial_index: int) -> str:
     short = uuid.uuid4().hex[:8]
     return f"{task_id}__{version_key}__t{trial_index}__{short}"
@@ -1621,6 +1614,7 @@ def _validate_evidence_file(
     expected_grader: dict[str, str],
     experiment_id: str | None = None,
     active_task: Any | None = None,
+    suite: Any | None = None,
     is_regraded: bool = False,
     initial_history: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1687,7 +1681,8 @@ def _validate_evidence_file(
         raise ExperimentValidationError(
             f"Evidence {evidence_path} final_response does not match trace.metadata.final_response"
         )
-    expected_summary = redact_value(_summarize_final_state(ev["final_state"]))
+    summarize_state = resolve_summarize_final_state(suite)
+    expected_summary = redact_value(summarize_state(ev["final_state"]))
     if _canonical_json(expected_summary) != _canonical_json(redact_value(trace.final_state)):
         raise ExperimentValidationError(
             f"Evidence {evidence_path} final_state summary does not match trace.final_state"
@@ -2413,7 +2408,7 @@ def _validate_and_load_existing_experiment(
         if tid in seen_meta_tasks:
             raise ExperimentValidationError(f"Duplicate task entry in {meta_path}.tasks: {tid!r}")
         seen_meta_tasks.add(tid)
-        expected_meta = suite.TASKS_BY_ID[tid].meta_dict()
+        expected_meta = task_meta_dict(suite.TASKS_BY_ID[tid])
         for field_name in ("id", "title", "description", "split"):
             if item.get(field_name) != expected_meta[field_name]:
                 raise ExperimentValidationError(
@@ -2531,6 +2526,27 @@ def _validate_and_load_existing_experiment(
                 raise ExperimentValidationError(
                     f"Incompatible grader_id for task {tid!r}"
                 )
+
+    suite_meta = extract_suite_meta(suite)
+    if "suite_name" in config and config["suite_name"] != suite_meta["suite_name"]:
+        raise ExperimentValidationError(
+            f"Incompatible suite_name: existing={config['suite_name']!r}, current={suite_meta['suite_name']!r}"
+        )
+    if "mcp_server_name" in config and config["mcp_server_name"] != suite_meta["mcp_server_name"]:
+        raise ExperimentValidationError(
+            f"Incompatible mcp_server_name: existing={config['mcp_server_name']!r}, "
+            f"current={suite_meta['mcp_server_name']!r}"
+        )
+    if "semantic_value_keys" in config and config["semantic_value_keys"] != suite_meta["semantic_value_keys"]:
+        raise ExperimentValidationError(
+            f"Incompatible semantic_value_keys: existing={config['semantic_value_keys']!r}, "
+            f"current={suite_meta['semantic_value_keys']!r}"
+        )
+    if "suite_sha256" in config and config["suite_sha256"] != suite_meta["suite_sha256"]:
+        raise ExperimentValidationError(
+            f"Incompatible suite_sha256: existing={config['suite_sha256']!r}, "
+            f"current={suite_meta['suite_sha256']!r}"
+        )
 
     _validate_experiment_meta_grading(
         meta,
@@ -2713,6 +2729,7 @@ def _validate_and_load_existing_experiment(
                 expected_grader=grader_by_task[trace.task_id],
                 experiment_id=meta_id,
                 active_task=suite.TASKS_BY_ID[trace.task_id],
+                suite=suite,
                 is_regraded=is_regraded,
                 initial_history=initial_history_obj,
             )
@@ -2839,7 +2856,8 @@ def run_single_trial(
     trace_id = _allocate_trace_id(output_dir, task.id, version_key, trial_index)
     active_suite = suite if suite is not None else _load_task_suite()
     grader_prov = _task_grader_provenance(active_suite, task)
-    mcp_server = _mcp_server_path()
+    mcp_cfg = resolve_mcp_config(active_suite, check_script_exists=True)
+    summarize_state = resolve_summarize_final_state(active_suite)
     sandbox_parent = output_dir / ".sandboxes" if keep_sandbox else None
     if sandbox_parent is not None:
         sandbox_parent.mkdir(parents=True, exist_ok=True)
@@ -2871,7 +2889,7 @@ def run_single_trial(
         patch_text = build_cordis_patch_yaml(
             persona_prefix=persona_prefix,
             sessions_dir=sessions_dir,
-            mcp_server_script=mcp_server,
+            mcp_server=mcp_cfg,
             state_path=state_path,
             audit_log_path=audit_path,
             model=model,
@@ -2930,12 +2948,19 @@ def run_single_trial(
 
         final_state_full = json.loads(state_path.read_text(encoding="utf-8"))
         audit_exists = audit_path.is_file()
-        if audit_exists:
+        if mcp_cfg is None:
+            audit_entries, audit_skipped_lines = [], 0
+            audit_source = "no_mcp_server"
+        elif audit_exists:
             audit_entries, audit_skipped_lines = _load_jsonl_records_with_errors(audit_path)
-            audit_source = "mcp_refund_server_log_partial" if audit_skipped_lines > 0 else "mcp_refund_server_log"
+            audit_source = (
+                f"mcp_{mcp_cfg.name}_server_log_partial"
+                if audit_skipped_lines > 0
+                else f"mcp_{mcp_cfg.name}_server_log"
+            )
         else:
             audit_entries, audit_skipped_lines = [], 0
-            audit_source = "mcp_refund_server_no_calls"
+            audit_source = f"mcp_{mcp_cfg.name}_server_no_calls"
 
         # Grade deterministically against actual final state and independent tool audit log.
         if timed_out or (error_msg is not None and outcome != "completed"):
@@ -3040,7 +3065,7 @@ def run_single_trial(
             "harness": "deepseek-harness",
             "harness_version": harness_version,
             "sampling": _build_sampling_config(max_tokens),
-            "tools_server": "refund-ops-sandbox (stdio MCP)",
+            "tools_server": f"{mcp_cfg.name} (stdio MCP)" if mcp_cfg is not None else "none",
         }
         trace_metadata: dict[str, Any] = {
             "experiment_id": experiment_id,
@@ -3072,7 +3097,7 @@ def run_single_trial(
             error=error_msg,
             environment_config=redact_value(environment_config),
             events=events,
-            final_state=redact_value(_summarize_final_state(final_state_full)),
+            final_state=redact_value(summarize_state(final_state_full)),
             metadata=redact_value(trace_metadata),
         )
 
@@ -3092,8 +3117,11 @@ def run_dry_run_config(
     model: str,
     max_tokens: int,
     persona_prefix: str,
+    suite: Any | None = None,
 ) -> tuple[int, str, str]:
     """Validate that DeepSeek Harness loads our --patch overlay cleanly via --dump-config."""
+    active_suite = suite if suite is not None else _load_task_suite()
+    mcp_cfg = resolve_mcp_config(active_suite, check_script_exists=True)
     with tempfile.TemporaryDirectory(prefix="dsh-dry-cfg-") as tmp:
         root = Path(tmp)
         dsh_home = root / "dsh_home"
@@ -3105,7 +3133,7 @@ def run_dry_run_config(
             build_cordis_patch_yaml(
                 persona_prefix=persona_prefix,
                 sessions_dir=sessions_dir,
-                mcp_server_script=_mcp_server_path(),
+                mcp_server=mcp_cfg,
                 state_path=root / "state.json",
                 audit_log_path=root / "audit.jsonl",
                 model=model,
@@ -3145,7 +3173,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--output-dir", required=True, help="Target experiment directory (e.g. out/live/<id>).")
     parser.add_argument("--experiment-id", help="Experiment ID (defaults to output-dir basename or existing id on --resume).")
-    parser.add_argument("--title", default=None, help=f"Experiment title (default: {DEFAULT_TITLE!r}).")
+    parser.add_argument("--title", default=None, help="Experiment title (defaults to suite DEFAULT_TITLE or generic title).")
+    parser.add_argument(
+        "--tasks-file",
+        default=None,
+        help="Optional path to a custom task suite Python module (defaults to examples/live_harness/suite.py).",
+    )
     parser.add_argument("--trials", type=int, default=None, help=f"Number of trials per task and version (default: {DEFAULT_TRIALS}; inherits existing on --resume).")
     parser.add_argument("--tasks", default=None, help="Optional comma-separated task IDs subset (inherits existing on --resume).")
     parser.add_argument("--versions", default=None, help="Comma-separated versions: baseline,candidate (default: baseline,candidate; inherits existing on --resume).")
@@ -3170,7 +3203,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.timeout_seconds is not None and args.timeout_seconds < 10:
         raise SystemExit("--timeout-seconds must be >= 10")
 
-    suite = _load_task_suite()
+    try:
+        suite = _load_task_suite(args.tasks_file) if args.tasks_file else _load_task_suite()
+    except (FileNotFoundError, TaskSuiteError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
     requested_task_ids: list[str] | None = _parse_csv(args.tasks) if args.tasks is not None else None
     if requested_task_ids is not None:
         if not requested_task_ids:
@@ -3199,6 +3235,7 @@ def main(argv: list[str] | None = None) -> int:
             model=model,
             max_tokens=max_tokens,
             persona_prefix=suite.PROMPT_VERSIONS["baseline"],
+            suite=suite,
         )
         print(json.dumps({
             "dry_run_config": True,
@@ -3345,7 +3382,8 @@ def main(argv: list[str] | None = None) -> int:
             max_tokens = args.max_tokens or DEFAULT_MAX_TOKENS
             timeout_seconds = args.timeout_seconds or DEFAULT_TIMEOUT_SECONDS
             target_trials = args.trials if args.trials is not None else DEFAULT_TRIALS
-            title = args.title if args.title is not None else DEFAULT_TITLE
+            suite_meta = extract_suite_meta(suite)
+            title = args.title if args.title is not None else (suite_meta["default_title"] or DEFAULT_TITLE)
             experiment_id = args.experiment_id or output_dir.name
 
             (output_dir / "runs").mkdir(parents=True, exist_ok=True)
@@ -3384,8 +3422,12 @@ def main(argv: list[str] | None = None) -> int:
                     "prompt_digests": prompt_digests,
                     "task_input_digests": task_input_digests,
                     "snapshot_digests": snapshot_digests,
+                    "suite_name": suite_meta["suite_name"],
+                    "suite_sha256": suite_meta["suite_sha256"],
+                    "mcp_server_name": suite_meta["mcp_server_name"],
+                    "semantic_value_keys": suite_meta["semantic_value_keys"],
                 },
-                "tasks": [t.meta_dict() for t in tasks],
+                "tasks": [task_meta_dict(t) for t in tasks],
                 "expected_run_count": expected_run_count,
                 "completed_run_count": 0,
                 "pass_count": 0,

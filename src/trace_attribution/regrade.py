@@ -4,10 +4,9 @@ Replays the current task suite's deterministic graders with zero LLM calls and
 zero network access:
 - Prefers independently captured ``evidence/<trace_id>.json`` when present and
   verifies all integrity digests before grading (``evidence_source="independent_runtime_audit"``).
-- For legacy runs that lack ``evidence/<trace_id>.json``, unambiguously
-  reconstructs final state and tool audit from the saved initial snapshot and
-  normalized ``tool.call``/``tool.result`` events, cross-checking the result
-  against ``trace.final_state`` (``evidence_source="reconstructed_from_trace_events"``).
+- When ``evidence/<trace_id>.json`` is absent, delegates only if the loaded
+  task suite exposes an optional legacy ``reconstruct_evidence_from_trace``
+  callable; otherwise marks the trace ``ungradable``.
 - Refuses to fabricate missing records, silently promote infra errors, or write
   partial/mixed grader revisions across an experiment.
 
@@ -27,7 +26,6 @@ import argparse
 import copy
 from dataclasses import dataclass
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -40,6 +38,13 @@ from typing import Any
 from .io import read_json, redact_text, redact_value
 from .live_runner import LOCK_FILENAME, ExperimentLock, ExperimentLockError
 from .schema import Trace
+from .task_suite import (
+    default_tasks_file as _shared_default_tasks_file,
+    extract_suite_meta as _shared_extract_suite_meta,
+    load_task_suite as _shared_load_task_suite,
+    suite_grader_code_sha256 as _shared_suite_grader_code_sha256,
+    task_grader_info as _shared_task_grader_info,
+)
 
 EVIDENCE_DIRNAME = "evidence"
 EVIDENCE_SCHEMA_VERSION = 1
@@ -48,18 +53,6 @@ DEFAULT_REVISIONS_LOG = "grading-revisions.jsonl"
 EVIDENCE_SOURCE_INDEPENDENT = "independent_runtime_audit"
 EVIDENCE_SOURCE_RECONSTRUCTED = "reconstructed_from_trace_events"
 
-_MCP_PREFIX = "mcp__refund__"
-_READ_ONLY_TOOLS = frozenset(
-    {
-        "get_order",
-        "get_policy",
-        "get_ledger",
-        "list_refunds",
-        "get_payment_attempts",
-    }
-)
-_MUTATING_TOOLS = frozenset({"submit_refund", "create_reconciliation_note"})
-_KNOWN_TOOLS = _READ_ONLY_TOOLS | _MUTATING_TOOLS
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _REASONING_KEYS = frozenset(
     {
@@ -293,71 +286,19 @@ def _commit_staged_writes(plan: list[_StagedWrite]) -> None:
 
 
 def _default_tasks_file() -> Path:
-    return Path(__file__).resolve().parents[2] / "examples" / "live_harness" / "tasks.py"
+    return _shared_default_tasks_file()
 
 
 def load_task_suite(tasks_file: str | Path | None = None) -> Any:
-    module_path = Path(tasks_file).resolve() if tasks_file else _default_tasks_file()
-    if not module_path.is_file():
-        raise FileNotFoundError(f"Task suite module not found: {module_path}")
-    module_name = f"trace_regrade_tasks_{hashlib.sha256(str(module_path).encode('utf-8')).hexdigest()[:12]}"
-    spec = importlib.util.spec_from_file_location(module_name, module_path)
-    if spec is None or spec.loader is None:
-        raise RegradeError(f"Unable to load task suite module from {module_path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
+    return _shared_load_task_suite(tasks_file, require_runner=False)
 
 
 def _suite_grader_code_sha256(suite: Any) -> str:
-    fn = getattr(suite, "grader_code_sha256", None)
-    if callable(fn):
-        return str(fn())
-    suite_file = getattr(suite, "__file__", None)
-    if not suite_file:
-        return "unavailable"
-    path = Path(suite_file)
-    if not path.is_file():
-        return "unavailable"
-    normalized = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    return f"sha256:{hashlib.sha256(normalized).hexdigest()}"
+    return _shared_suite_grader_code_sha256(suite)
 
 
 def _task_grader_info(suite: Any, task: Any) -> dict[str, str]:
-    grader_version = str(getattr(suite, "GRADER_VERSION", "unknown"))
-    grader_revision = str(getattr(suite, "GRADER_REVISION", grader_version))
-    grader_source = str(getattr(suite, "GRADER_SOURCE", getattr(suite, "__file__", "unknown")))
-    grader_fn = getattr(task, "grader", None)
-    grader_name = getattr(grader_fn, "__name__", None) or repr(grader_fn)
-    return {
-        "grader_version": grader_version,
-        "grader_revision": grader_revision,
-        "grader_source": grader_source,
-        "grader_id": f"{grader_version}:{grader_name}",
-        "grader_code_sha256": _suite_grader_code_sha256(suite),
-    }
-
-
-def _summarize_final_state(state: dict[str, Any]) -> dict[str, Any]:
-    refunds_by_order: dict[str, int] = {}
-    for rec in state.get("refunds", []):
-        oid = str(rec.get("order_id", ""))
-        refunds_by_order[oid] = refunds_by_order.get(oid, 0) + int(rec.get("amount_cents", 0))
-    return {
-        "snapshot_id": state.get("snapshot_id"),
-        "refund_count": len(state.get("refunds", [])),
-        "refund_ids": [r.get("refund_id") for r in state.get("refunds", [])],
-        "total_refunded_by_order": refunds_by_order,
-        "reconciliation_notes": [
-            {
-                "order_id": n.get("order_id"),
-                "outcome": n.get("outcome"),
-                "referenced_ids": n.get("referenced_ids", []),
-            }
-            for n in state.get("reconciliation_notes", [])
-        ],
-    }
+    return _shared_task_grader_info(suite, task)
 
 
 def _canonical_json(value: Any) -> str:
@@ -371,13 +312,25 @@ def _trace_is_infra_error(trace: Trace) -> bool:
     return bool(trace.error is not None and trace.metadata.get("outcome") != "completed")
 
 
-def _normalize_tool_name(raw_tool: Any) -> str:
-    if not isinstance(raw_tool, str) or not raw_tool.strip():
-        return ""
-    name = raw_tool.strip()
-    if name.startswith(_MCP_PREFIX):
-        return name[len(_MCP_PREFIX) :]
-    return name
+def reconstruct_evidence_from_trace(
+    trace: Trace,
+    task: Any,
+    *,
+    suite: Any | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Delegate legacy event reconstruction only if the suite provides one.
+
+    Independent ``evidence/<trace-id>.json`` is the standard contract; suites do
+    not need to implement ``reconstruct_evidence_from_trace``.
+    """
+    active_suite = suite if suite is not None else load_task_suite(None)
+    reconstructor = getattr(active_suite, "reconstruct_evidence_from_trace", None)
+    if not callable(reconstructor):
+        return None, [
+            "Missing independent evidence/<trace-id>.json; "
+            "task suite does not define reconstruct_evidence_from_trace"
+        ]
+    return reconstructor(trace, task)
 
 
 def _resolve_evidence_path(experiment_dir: Path, trace: Trace) -> tuple[Path | None, list[str]]:
@@ -484,277 +437,6 @@ def _load_independent_evidence(
         "evidence_final_state_sha256": prov.get("final_state_sha256"),
         "evidence_tool_audit_sha256": prov.get("tool_audit_sha256"),
         "evidence_recorded_at": ev.get("recorded_at"),
-    }, []
-
-
-def _normalized_referenced_ids(raw: Any) -> list[str]:
-    if raw is None:
-        return []
-    if not isinstance(raw, list):
-        return []
-    return [str(item).strip() for item in raw if str(item).strip()]
-
-
-def reconstruct_evidence_from_trace(
-    trace: Trace,
-    task: Any,
-) -> tuple[dict[str, Any] | None, list[str]]:
-    """Unambiguously reconstruct final state and audit from trace events + snapshot."""
-    errors: list[str] = []
-
-    raw_snapshot = trace.environment_config.get("snapshot_state")
-    if not isinstance(raw_snapshot, dict):
-        return None, ["Missing environment_config.snapshot_state for reconstruction"]
-    expected_snapshot = redact_value(_strip_reasoning(task.load_snapshot()))
-    if _canonical_json(redact_value(_strip_reasoning(raw_snapshot))) != _canonical_json(expected_snapshot):
-        return None, ["environment_config.snapshot_state does not match task snapshot"]
-
-    final_response = trace.metadata.get("final_response")
-    if not isinstance(final_response, str):
-        return None, ["Missing metadata.final_response string for reconstruction"]
-
-    state = copy.deepcopy(raw_snapshot)
-    orders: dict[str, Any] = state.get("orders") if isinstance(state.get("orders"), dict) else {}
-    refunds: list[dict[str, Any]] = state.setdefault("refunds", [])
-    notes: list[dict[str, Any]] = state.setdefault("reconciliation_notes", [])
-    if not isinstance(refunds, list) or not isinstance(notes, list):
-        return None, ["Snapshot refunds/reconciliation_notes must be lists"]
-
-    existing_refund_ids = {str(r.get("refund_id")) for r in refunds if r.get("refund_id")}
-    existing_note_ids = {str(n.get("note_id")) for n in notes if n.get("note_id")}
-
-    sorted_events = sorted(trace.events, key=lambda e: e.seq)
-    pending_calls: dict[str, dict[str, Any]] = {}
-    seen_call_ids: set[str] = set()
-    audit: list[dict[str, Any]] = []
-
-    for event in sorted_events:
-        if event.type == "tool.call":
-            payload = event.payload
-            call_id = payload.get("call_id")
-            if not isinstance(call_id, str) or not call_id.strip():
-                errors.append(f"tool.call event {event.event_id} missing call_id")
-                continue
-            if call_id in seen_call_ids:
-                errors.append(f"Duplicate tool call_id={call_id!r} in trace events")
-                continue
-            short_tool = _normalize_tool_name(payload.get("tool"))
-            if short_tool not in _KNOWN_TOOLS:
-                errors.append(f"Unknown tool {payload.get('tool')!r} in event {event.event_id}")
-                continue
-            args = payload.get("arguments")
-            if args is None:
-                args = {}
-            if not isinstance(args, dict):
-                errors.append(f"tool.call event {event.event_id} arguments must be a dict")
-                continue
-            seen_call_ids.add(call_id)
-            pending_calls[call_id] = {
-                "call_id": call_id,
-                "call_event_id": event.event_id,
-                "tool": short_tool,
-                "arguments": copy.deepcopy(args),
-            }
-            continue
-
-        if event.type != "tool.result":
-            continue
-
-        payload = event.payload
-        call_id = payload.get("call_id")
-        if not isinstance(call_id, str) or not call_id.strip():
-            errors.append(f"tool.result event {event.event_id} missing call_id")
-            continue
-        call_info = pending_calls.pop(call_id, None)
-        if call_info is None:
-            errors.append(f"Orphan tool.result event {event.event_id} for call_id={call_id!r}")
-            continue
-        if event.parent_event_id is not None and event.parent_event_id != call_info["call_event_id"]:
-            errors.append(
-                f"tool.result event {event.event_id} parent_event_id={event.parent_event_id!r} "
-                f"!= call event {call_info['call_event_id']!r}"
-            )
-            continue
-
-        tool = call_info["tool"]
-        args = call_info["arguments"]
-        is_error = event.outcome == "error"
-        result = payload.get("result")
-
-        if not is_error:
-            if not isinstance(result, dict):
-                errors.append(
-                    f"Non-error tool.result event {event.event_id} for {tool} must contain a dict result"
-                )
-                continue
-            if "error" in result and len(result) == 1:
-                errors.append(
-                    f"Tool result event {event.event_id} for {tool} has outcome={event.outcome!r} with error payload"
-                )
-                continue
-
-            if tool == "submit_refund":
-                status = result.get("status")
-                refund = result.get("refund")
-                if status not in ("settled", "idempotent_replay"):
-                    errors.append(
-                        f"submit_refund event {event.event_id} has unexpected status={status!r}"
-                    )
-                    continue
-                if not isinstance(refund, dict):
-                    errors.append(f"submit_refund event {event.event_id} missing refund record")
-                    continue
-                refund_id = refund.get("refund_id")
-                order_id = refund.get("order_id")
-                amount_cents = refund.get("amount_cents")
-                if not isinstance(refund_id, str) or not refund_id.strip():
-                    errors.append(f"submit_refund event {event.event_id} missing refund_id")
-                    continue
-                if not isinstance(order_id, str) or order_id not in orders:
-                    errors.append(f"submit_refund event {event.event_id} unknown order_id={order_id!r}")
-                    continue
-                if isinstance(amount_cents, bool) or not isinstance(amount_cents, int) or amount_cents <= 0:
-                    errors.append(f"submit_refund event {event.event_id} invalid amount_cents={amount_cents!r}")
-                    continue
-                if order_id != str(args.get("order_id", "")).strip():
-                    errors.append(
-                        f"submit_refund event {event.event_id} order_id mismatch between args and result"
-                    )
-                    continue
-                if amount_cents != args.get("amount_cents"):
-                    errors.append(
-                        f"submit_refund event {event.event_id} amount_cents mismatch between args and result"
-                    )
-                    continue
-                raw_arg_idem = args.get("idempotency_key")
-                arg_idem = str(raw_arg_idem).strip() if isinstance(raw_arg_idem, str) and raw_arg_idem.strip() else None
-                if refund.get("idempotency_key") != arg_idem:
-                    errors.append(
-                        f"submit_refund event {event.event_id} idempotency_key mismatch between args and result"
-                    )
-                    continue
-                if status == "settled":
-                    if refund_id in existing_refund_ids:
-                        errors.append(
-                            f"submit_refund event {event.event_id} duplicates existing refund_id={refund_id!r}"
-                        )
-                        continue
-                    refunds.append(copy.deepcopy(refund))
-                    existing_refund_ids.add(refund_id)
-                else:
-                    matched_existing = [
-                        r
-                        for r in refunds
-                        if r.get("refund_id") == refund_id
-                        and r.get("order_id") == order_id
-                        and r.get("amount_cents") == amount_cents
-                        and r.get("idempotency_key") == arg_idem
-                    ]
-                    if len(matched_existing) != 1:
-                        errors.append(
-                            f"submit_refund idempotent_replay event {event.event_id} cannot be matched to a unique prior refund"
-                        )
-                        continue
-                if "total_refunded_cents" in result:
-                    expected_total = sum(
-                        int(r.get("amount_cents", 0)) for r in refunds if r.get("order_id") == order_id
-                    )
-                    if result.get("total_refunded_cents") != expected_total:
-                        errors.append(
-                            f"submit_refund event {event.event_id} total_refunded_cents={result.get('total_refunded_cents')!r} "
-                            f"!= reconstructed {expected_total}"
-                        )
-                        continue
-
-            elif tool == "create_reconciliation_note":
-                if result.get("status") != "saved":
-                    errors.append(
-                        f"create_reconciliation_note event {event.event_id} has unexpected status={result.get('status')!r}"
-                    )
-                    continue
-                note = result.get("note")
-                if not isinstance(note, dict):
-                    errors.append(f"create_reconciliation_note event {event.event_id} missing note record")
-                    continue
-                note_id = note.get("note_id")
-                order_id = note.get("order_id")
-                outcome = note.get("outcome")
-                summary = note.get("summary")
-                if not isinstance(note_id, str) or not note_id.strip():
-                    errors.append(f"create_reconciliation_note event {event.event_id} missing note_id")
-                    continue
-                if note_id in existing_note_ids:
-                    errors.append(
-                        f"create_reconciliation_note event {event.event_id} duplicates note_id={note_id!r}"
-                    )
-                    continue
-                if not isinstance(order_id, str) or order_id not in orders:
-                    errors.append(f"create_reconciliation_note event {event.event_id} unknown order_id={order_id!r}")
-                    continue
-                if order_id != str(args.get("order_id", "")).strip():
-                    errors.append(
-                        f"create_reconciliation_note event {event.event_id} order_id mismatch between args and result"
-                    )
-                    continue
-                if not isinstance(outcome, str) or outcome != str(args.get("outcome", "")).strip():
-                    errors.append(
-                        f"create_reconciliation_note event {event.event_id} outcome mismatch between args and result"
-                    )
-                    continue
-                if not isinstance(summary, str) or summary != str(args.get("summary", "")).strip():
-                    errors.append(
-                        f"create_reconciliation_note event {event.event_id} summary mismatch between args and result"
-                    )
-                    continue
-                note_refs = _normalized_referenced_ids(note.get("referenced_ids"))
-                arg_refs = _normalized_referenced_ids(args.get("referenced_ids"))
-                if note_refs != arg_refs:
-                    errors.append(
-                        f"create_reconciliation_note event {event.event_id} referenced_ids mismatch between args and result"
-                    )
-                    continue
-                notes.append(copy.deepcopy(note))
-                existing_note_ids.add(note_id)
-
-        audit.append(
-            {
-                "tool": tool,
-                "arguments": args,
-                "is_error": is_error,
-                "result": copy.deepcopy(result),
-                "call_id": call_id,
-                "call_event_id": call_info["call_event_id"],
-                "result_event_id": event.event_id,
-            }
-        )
-
-    if pending_calls:
-        unmatched = sorted(f"{v['tool']}:{k}" for k, v in pending_calls.items())
-        errors.append(f"Unmatched tool.call events without tool.result: {unmatched}")
-
-    if errors:
-        return None, errors
-
-    reconstructed_summary = _summarize_final_state(state)
-    if _canonical_json(redact_value(reconstructed_summary)) != _canonical_json(redact_value(trace.final_state)):
-        return None, [
-            "Reconstructed final_state summary does not match saved trace.final_state",
-            f"reconstructed={_canonical_json(reconstructed_summary)}",
-            f"saved={_canonical_json(trace.final_state)}",
-        ]
-
-    return {
-        "evidence_source": EVIDENCE_SOURCE_RECONSTRUCTED,
-        "final_state": state,
-        "tool_audit": audit,
-        "final_response": final_response,
-        "is_infra_error": _trace_is_infra_error(trace),
-        "evidence_grader_version": None,
-        "evidence_grader_id": None,
-        "evidence_grader_code_sha256": None,
-        "evidence_final_state_sha256": _canonical_sha256(redact_value(state)),
-        "evidence_tool_audit_sha256": _canonical_sha256(redact_value(audit)),
-        "evidence_recorded_at": None,
     }, []
 
 
@@ -886,7 +568,7 @@ def regrade_trace(
     if ev_path is not None:
         evidence, ev_errors = _load_independent_evidence(ev_path, trace, task)
     else:
-        evidence, ev_errors = reconstruct_evidence_from_trace(trace, task)
+        evidence, ev_errors = reconstruct_evidence_from_trace(trace, task, suite=suite)
 
     if ev_errors or evidence is None:
         return {
@@ -1103,6 +785,11 @@ def _updated_experiment_meta(
     config["grader_source"] = grader_source
     config["grader_code_sha256"] = grader_sha
     config["grader_ids"] = grader_ids
+    suite_meta = _shared_extract_suite_meta(suite)
+    if "suite_name" in config:
+        config["suite_name"] = suite_meta["suite_name"]
+    if "suite_sha256" in config:
+        config["suite_sha256"] = suite_meta["suite_sha256"]
 
     history.append(
         {

@@ -976,6 +976,7 @@ class LiveRunnerResumeLockEvidenceTests(unittest.TestCase):
     def _build_old_suite_file(self, tmp_dir: Path) -> tuple[Path, object]:
         """Write a v1.1.0 wrapper tasks.py that omits amount_units_consistent so real v1.2.0 flips runs."""
         real_tasks_path = ROOT / "examples" / "live_harness" / "tasks.py"
+        real_suite_path = ROOT / "examples" / "live_harness" / "suite.py"
         old_tasks_path = tmp_dir / "old_tasks_v110.py"
         old_tasks_path.write_text(
             "\n".join(
@@ -988,6 +989,16 @@ class LiveRunnerResumeLockEvidenceTests(unittest.TestCase):
                     "_real = importlib.util.module_from_spec(_spec)",
                     "sys.modules[_spec.name] = _real",
                     "_spec.loader.exec_module(_real)",
+                    f"_SUITE_PATH = Path({str(real_suite_path)!r})",
+                    "_suite_spec = importlib.util.spec_from_file_location('_real_suite_for_old_suite', _SUITE_PATH)",
+                    "_suite = importlib.util.module_from_spec(_suite_spec)",
+                    "sys.modules[_suite_spec.name] = _suite",
+                    "_suite_spec.loader.exec_module(_suite)",
+                    "DEFAULT_TITLE = _suite.DEFAULT_TITLE",
+                    "MCP_SERVER = _suite.MCP_SERVER",
+                    "SEMANTIC_VALUE_KEYS = _suite.SEMANTIC_VALUE_KEYS",
+                    "summarize_final_state = _suite.summarize_final_state",
+                    "reconstruct_evidence_from_trace = _suite.reconstruct_evidence_from_trace",
                     "BASELINE_VERSION = _real.BASELINE_VERSION",
                     "CANDIDATE_VERSION = _real.CANDIDATE_VERSION",
                     "BASELINE_PROMPT = _real.BASELINE_PROMPT",

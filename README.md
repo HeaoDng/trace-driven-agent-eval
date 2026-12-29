@@ -35,12 +35,12 @@ flowchart LR
 
 | 功能 | 当前实现 |
 | --- | --- |
-| Trace 比较 | 归一化易变字段，对齐事件，输出新增、删除、修改与首次分叉，检查父子关系 |
+| Trace 比较 | 归一化易变字段（可配置 `--semantic-keys` 保留业务 ID），对齐事件，输出新增、删除、修改与首次分叉，检查父子关系 |
 | 规则归因 | 将分叉证据与 `ChangeManifest` 匹配，输出类别、匹配分数与证据事件 |
-| 回归门禁 | 汇总多轮通过结果，检查跨任务退化、试验矩阵完整性与已晋升回归任务 |
-| 评测集晋升 | 对满足条件的 challenge 样本脱敏，追加写入带 SHA-256 哈希链的评测集 |
-| 真实实验 | 通过 DeepSeek Harness 调用模型，在受控退款 MCP 沙箱执行任务并保存证据 |
-| 离线重判 | 使用确定性判分器重新评估已保存记录，保留历史评分与版本信息 |
+| 回归门禁 | 汇总多轮通过结果，检查跨任务退化、试验组合完整性与已晋升回归任务 |
+| 评测集晋升 | 对满足条件的 challenge 样本脱敏，追加写入带 SHA-256 摘要校验的评测集 |
+| 真实实验 | 通过 DeepSeek Harness 调用模型，经通用 `task_suite` 协议挂载可选 MCP 沙箱并保存证据（默认内置退款示例套件） |
+| 离线重判 | 基于独立 `evidence/<trace-id>.json` 调用确定性判分器离线重判，保留历史评分与版本信息 |
 | Langfuse | 导入本地 JSON，或将落盘实验上传并回读核对 observations 与 scores |
 | Coding Agent 接入 | `import-agent` 导入 Codex CLI JSON/JSONL 事件流，并复用 Langfuse adapter 导入 Claude Code 等导出 |
 | Web 展示 | 浏览实验、双版本 Trace、断言、最终状态、归因和评分修订记录，下载 JSON / JSONL |
@@ -120,7 +120,13 @@ $env:DSH_EXE = "<path-to-dsh-executable>"
 python -m trace_attribution.live_runner --output-dir out/live/my-refund-exp --tasks refund-timeout-recovery,partial-refund-cap,evidence-reconciliation-report --versions baseline,candidate --trials 2 --model nvidia/nemotron-3.5-super-vl:free
 ```
 
-每次运行保存原始会话事件、标准化 Trace、独立运行证据和确定性断言结果。任务中的订单、退款与账务由本地受控沙箱提供。
+每次运行保存原始会话事件、标准化 Trace、独立运行证据和确定性断言结果。默认套件为 [suite.py](examples/live_harness/suite.py)（封装 [tasks.py](examples/live_harness/tasks.py) 与受控退款 MCP 服务）。接入其他业务 Agent 时，无需修改核心源码，编写符合 `src/trace_attribution/task_suite.py` 约定的 Python 模块并通过 `--tasks-file` 传入即可：
+
+```powershell
+python -m trace_attribution.live_runner --tasks-file path\to\my_suite.py --output-dir out/live/my-exp --trials 2 --model nvidia/nemotron-3.5-super-vl:free
+```
+
+`MCP_SERVER` 为可选项，未配置时按无工具纯文本任务运行；`SEMANTIC_VALUE_KEYS` 声明需要在 diff 归一化时保留的业务键名（如 `ticket_id`、`pr_number`），CLI `compare` / `promote` 也支持 `--semantic-keys`。详见 [使用指南](docs/usage.md) 与 [架构与数据约定](docs/architecture.md)。
 
 ### 5. 查看 Web 页面
 
@@ -148,7 +154,7 @@ trace-attribution serve --data-dir out/live --port 8765
 - `pass_pow_k` 表示当前收集的 k 次运行全部通过，空集合为失败。它是观测结果，样本量需要随报告一起展示。
 - `pass_at_k` 表示给定运行集合中至少一次通过。当前实现直接汇总已有结果。
 - 归因的 `confidence` 表示规则匹配强度。当前输出保留 `causal_status=unverified` 和 `counterfactual_required=true`，因果判断需要补充消融或反事实实验。
-- 哈希链支持检测历史记录被局部修改。完整历史被重新计算并替换时，需要外部可信锚点提供额外保障。
+- 评测集修订通过 `cases` 的 SHA-256 摘要与整数 `parent_revision` 支持检测局部修改。完整历史被重新计算并替换时，需要外部可信锚点提供额外保障。
 - Trace 中的模型输入来自可观测会话历史，记录包含完整性标记。Harness 内部运行时提示词和工具 Schema 的完整网络请求体尚未采集。
 
 ## 文档
@@ -173,7 +179,7 @@ node --check src/trace_attribution/web/app.js
 ```text
 src/trace_attribution/    数据模型、比较、归因、门禁、运行器和 Web
 examples/fixtures/       合成 Trace、运行结果与 Langfuse 导出样例
-examples/live_harness/   受控任务、快照、MCP 服务与确定性判分器
+examples/live_harness/   默认退款示例套件（suite.py）、任务与判分器（tasks.py）、MCP 服务与历史事件重建辅助
 tests/                   单元测试与针对性回归测试
 docs/                    使用、架构与实验说明
 out/                     本地运行产物，由执行命令生成

@@ -53,7 +53,12 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     baseline = load_trace(args.baseline)
     candidate = load_trace(args.candidate)
     manifest = load_manifest(args.manifest) if args.manifest else None
-    diff = diff_traces(baseline, candidate, context_window=args.context_window)
+    diff = diff_traces(
+        baseline,
+        candidate,
+        context_window=args.context_window,
+        extra_semantic_keys=_parse_promoted_arg(args.semantic_keys),
+    )
     attribution = attribute_divergence(diff, manifest)
 
     report: dict[str, Any] = {
@@ -123,7 +128,12 @@ def _cmd_promote(args: argparse.Namespace) -> int:
         fail_on_any_regression=args.fail_on_any_regression,
     )
 
-    diff = diff_traces(baseline, candidate, context_window=args.context_window)
+    diff = diff_traces(
+        baseline,
+        candidate,
+        context_window=args.context_window,
+        extra_semantic_keys=_parse_promoted_arg(args.semantic_keys),
+    )
     attribution = attribute_divergence(diff, manifest)
 
     if args.challenge_case:
@@ -459,6 +469,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--baseline-runs")
     p_cmp.add_argument("--candidate-runs")
     p_cmp.add_argument("--context-window", type=int, default=2)
+    p_cmp.add_argument(
+        "--semantic-keys",
+        help="Optional comma-separated extra key names preserved verbatim during diff normalization (e.g. ticket_id,pr_number).",
+    )
     p_cmp.add_argument("--json", action="store_true")
     p_cmp.set_defaults(func=_cmd_compare)
 
@@ -489,6 +503,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pro.add_argument("--promoted-tasks")
     p_pro.add_argument("--threshold", type=float, default=0.7)
     p_pro.add_argument("--context-window", type=int, default=2)
+    p_pro.add_argument(
+        "--semantic-keys",
+        help="Optional comma-separated extra key names preserved verbatim during diff normalization (e.g. ticket_id,pr_number).",
+    )
     p_pro.add_argument("--fail-on-any-regression", action="store_true")
     p_pro.add_argument("--json", action="store_true")
     p_pro.set_defaults(func=_cmd_promote)
