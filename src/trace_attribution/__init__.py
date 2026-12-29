@@ -1,5 +1,6 @@
 """Trace-level rule-based upgrade attribution and behavioral evalset promotion MVP."""
 
+from .agent_adapter import convert_codex_events, detect_agent_source, load_agent_trace
 from .attributor import attribute_divergence
 from .diff_engine import diff_traces, normalize_value
 from .evalset_manager import (
@@ -55,9 +56,12 @@ __all__ = [
     "compare_runs",
     "compute_case_digest",
     "compute_task_metrics",
+    "convert_codex_events",
     "convert_langfuse_export",
+    "detect_agent_source",
     "diff_traces",
     "evaluate_promotion",
+    "load_agent_trace",
     "load_langfuse_trace",
     "load_latest_regression_cases",
     "normalize_value",

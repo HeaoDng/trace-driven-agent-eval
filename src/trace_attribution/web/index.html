@@ -4,89 +4,117 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>轨迹归因实验笔记 · trace-attribution</title>
+  <title>trace-attribution · 实验对比与轨迹工作台</title>
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
-  <a class="skip-link" href="#main-content">跳至正文</a>
+  <a class="skip-link" href="#route-view">跳至主内容</a>
 
-  <div class="page-shell">
-    <aside class="left-rail" aria-label="实验与运行目录">
-      <details id="dir-drawer" class="rail-drawer" open>
-        <summary class="rail-drawer-summary">实验与任务目录</summary>
-        <div class="rail-inner">
-          <div class="site-mark">
-            <a href="#top" id="brand-link" class="plain-link">trace-attribution</a>
-            <div class="site-sub">本地只读实验档案</div>
+  <div id="app-shell" class="app-shell">
+    <aside id="sidebar" class="sidebar" aria-label="工作区目录">
+      <div id="sidebar-inner" class="sidebar-inner">
+        <div class="site-mark">
+          <div class="site-mark-row">
+            <a href="#top" id="brand-link" class="brand-link">trace-attribution</a>
+            <button type="button" id="sidebar-close-btn" class="stx-btn stx-btn-xs sidebar-mobile-close" aria-label="关闭目录">×</button>
           </div>
-
-          <section class="rail-section" aria-labelledby="exp-dir-heading">
-            <div class="rail-heading-row">
-              <h2 id="exp-dir-heading" class="rail-heading">实验记录</h2>
-              <button type="button" id="rail-refresh-btn" class="text-btn">刷新</button>
-            </div>
-            <div id="experiment-list" class="rail-list" aria-live="polite">
-              <p class="muted-note">正在读取实验列表……</p>
-            </div>
-          </section>
-
-          <section id="task-dir-section" class="rail-section" aria-labelledby="task-dir-heading" hidden>
-            <h2 id="task-dir-heading" class="rail-heading">任务与试验</h2>
-            <div id="task-nav-list" class="rail-list"></div>
-          </section>
+          <div class="site-sub">Agent 升级评估与轨迹工作台</div>
         </div>
-      </details>
+
+        <section id="exp-dir-section" class="rail-section" aria-labelledby="exp-dir-heading">
+          <div class="rail-heading-row">
+            <h2 id="exp-dir-heading" class="rail-heading">实验目录</h2>
+            <button type="button" id="rail-refresh-btn" class="stx-link-btn">刷新</button>
+          </div>
+          <div id="experiment-list" class="rail-list" aria-live="polite">
+            <p class="muted-note">正在读取实验列表…</p>
+          </div>
+        </section>
+
+        <section id="task-dir-section" class="rail-section" aria-labelledby="task-dir-heading" hidden>
+          <h2 id="task-dir-heading" class="rail-heading">任务与试验</h2>
+          <div id="task-nav-list" class="rail-list"></div>
+        </section>
+
+        <section id="trace-dir-section" class="rail-section" aria-labelledby="trace-dir-heading" hidden>
+          <div class="rail-heading-row">
+            <h2 id="trace-dir-heading" class="rail-heading">Trace Library</h2>
+            <button type="button" id="trace-refresh-btn" class="stx-link-btn">刷新</button>
+          </div>
+          <div id="trace-nav-list" class="rail-list" aria-live="polite">
+            <p class="muted-note">正在读取 Trace 列表…</p>
+          </div>
+        </section>
+      </div>
     </aside>
 
-    <main id="main-content" class="article-column" tabindex="-1">
-      <header id="top" class="article-header">
-        <nav class="top-nav" aria-label="页内导航">
-          <a href="#sec-overview">总览</a>
-          <span class="nav-sep" aria-hidden="true">·</span>
-          <a href="#sec-metrics">门禁与指标</a>
-          <span class="nav-sep" aria-hidden="true">·</span>
-          <a href="#sec-traces">配对轨迹</a>
-          <span class="nav-sep" aria-hidden="true">·</span>
-          <a href="#sec-assertions">断言与终态</a>
-          <span class="nav-sep" aria-hidden="true">·</span>
-          <a href="#sec-attribution">归因证据</a>
-          <span class="nav-sep" aria-hidden="true">·</span>
-          <a href="#sec-manifest">变更清单</a>
-          <span class="nav-sep" aria-hidden="true">·</span>
-          <a href="#sec-raw">原始数据</a>
-          <span class="nav-sep" aria-hidden="true">·</span>
-          <button type="button" id="top-refresh-btn" class="text-btn">重新加载</button>
-        </nav>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden aria-hidden="true"></div>
 
-        <h1 id="page-title" class="article-title">轨迹归因实验笔记</h1>
-        <p id="page-meta" class="article-meta">等待连接本地只读服务…</p>
+    <div class="app-main">
+      <header id="topbar" class="topbar" aria-label="工作区导航">
+        <div class="topbar-left">
+          <button type="button" id="sidebar-toggle-btn" class="stx-btn" aria-expanded="true" aria-controls="sidebar" title="展开或收起左侧目录">
+            目录
+          </button>
+          <nav class="workspace-tabs" aria-label="工作区切换">
+            <a id="ws-tab-compare" class="ws-tab is-active" href="#top" data-workspace-link="compare" aria-current="page">
+              实验对比
+            </a>
+            <a id="ws-tab-trace" class="ws-tab" href="#view=trace" data-workspace-link="trace">
+              Trace Explorer
+            </a>
+            <a id="ws-tab-import" class="ws-tab" href="#view=import" data-workspace-link="import">
+              导入 Codex
+            </a>
+          </nav>
+        </div>
+        <div class="topbar-right">
+          <span id="topbar-context" class="topbar-context mono">等待连接本地服务…</span>
+          <button type="button" id="top-refresh-btn" class="stx-btn">重新加载</button>
+        </div>
       </header>
 
       <div id="status-region" class="status-region" role="status" aria-live="polite"></div>
 
-      <div id="article-body" class="article-body">
-        <p class="loading-line">正在读取 <code>GET /api/experiments</code>……</p>
-      </div>
+      <main id="route-view" class="route-view" data-view="compare" tabindex="-1">
+        <div id="compare-workspace" class="compare-workspace">
+          <div class="compare-main-col">
+            <header id="top" class="cmp-header">
+              <div class="cmp-header-kicker-row">
+                <span class="stx-kicker">EXPERIMENT</span>
+                <span id="cmp-header-badge" class="stx-status-pill stx-status-neutral" hidden></span>
+              </div>
+              <h1 id="page-title" class="cmp-title">实验对比工作台</h1>
+              <p id="page-meta" class="cmp-meta mono">等待连接本地服务…</p>
+              <nav class="cmp-layer-nav" aria-label="对比视图层级导航">
+                <a href="#layer-conclusion" class="cmp-nav-link" data-layer-link="conclusion">01 结论</a>
+                <a href="#layer-evidence" class="cmp-nav-link" data-layer-link="evidence">02 证据</a>
+                <a href="#layer-raw" class="cmp-nav-link" data-layer-link="raw">03 原始数据</a>
+              </nav>
+            </header>
 
-      <footer class="article-footer">
-        <hr class="rule">
-        <p class="footer-note"><a href="#top">返回顶部</a></p>
-      </footer>
-    </main>
+            <div id="article-body" class="cmp-body">
+              <p class="loading-line">正在初始化工作台…</p>
+            </div>
 
-    <aside class="right-rail" aria-label="旁注">
-      <details id="notes-drawer" class="rail-drawer" open>
-        <summary class="rail-drawer-summary">旁注</summary>
-        <div class="rail-inner">
-          <h2 class="rail-heading">旁注</h2>
-          <ol id="sidenotes-list" class="sidenotes-list">
-            <li class="sidenote-item">
-              <code>pass^k</code> 要求该任务的 k 次试验全部通过，失败与基础设施错误都计入分母。
-            </li>
-          </ol>
+            <footer class="cmp-footer">
+              <a href="#top" class="stx-link-btn">返回顶部</a>
+            </footer>
+          </div>
+
+          <aside class="cmp-sidenotes" aria-label="旁注">
+            <h2 class="rail-heading">旁注</h2>
+            <ol id="sidenotes-list" class="sidenotes-list">
+              <li class="sidenote-item"><code>pass^k</code> 要求该任务的 k 次试验全部通过。</li>
+            </ol>
+          </aside>
         </div>
-      </details>
-    </aside>
+
+        <div id="trace-workspace" class="trace-workspace" hidden></div>
+
+        <div id="import-workspace" class="import-workspace-host" hidden></div>
+      </main>
+    </div>
   </div>
 
   <script src="./app.js" defer></script>

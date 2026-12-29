@@ -358,6 +358,7 @@
       if (opts.id) node.id = opts.id;
       if (opts.text !== undefined && opts.text !== null) node.textContent = String(opts.text);
       if (opts.type) node.type = opts.type;
+      if (opts.value !== undefined && opts.value !== null) node.value = String(opts.value);
       if (opts.title) node.title = String(opts.title);
       if (opts.attrs) {
         const attrKeys = Object.keys(opts.attrs);
@@ -1222,11 +1223,35 @@
    * -------------------------------------------------------------------------- */
 
   const state = {
+    view: "compare",
+    compareEvidenceTab: "traces", // "traces" | "assertions" | "attribution" | "manifest"
+    rawLayerOpen: false,
+    sidebarCollapsed: false,
+    sidebarMobileOpen: false,
     experiments: [],
+    traces: [],
     listLoading: false,
     listError: null,
+    traceLoading: false,
+    traceError: null,
     selectedExpId: null,
+    selectedTracePath: null,
     bundle: null,
+    standaloneTrace: null,
+    standaloneIndex: [],
+    standaloneByKey: new Map(),
+    standaloneTree: null,
+    standaloneSummary: null,
+    standaloneExpandedKeys: new Set(),
+    standaloneSearch: "",
+    standaloneCategoryFilter: "all",
+    standaloneExactTypeFilter: null,
+    standaloneHideNoise: false,
+    standaloneDetailTab: "preview",
+    standaloneLeftTab: "stream", // "stream" | "tree" (used in compact 2-pane mode < 1200px)
+    standaloneTreeCollapsed: false, // wide-screen tree collapse toggle
+    standaloneDrawerOpen: false,
+    standaloneMetaOpen: false,
     bundleLoading: false,
     bundleError: null,
     tasksIndex: [],
@@ -1238,6 +1263,14 @@
     rawCache: new Map(), // key: `${expId}:${traceId}` -> {loading, text, error}
     listAbort: null,
     bundleAbort: null,
+    standaloneAbort: null,
+    importFile: null,
+    importLoading: false,
+    importError: null,
+    importResult: null,
+    importTaskId: "",
+    importAgentVersion: "",
+    importTrialIndex: 0,
   };
 
   function readHashState() {
@@ -1245,7 +1278,10 @@
     if (!raw || raw.indexOf("=") === -1) return {};
     const params = new URLSearchParams(raw);
     const out = {};
+    const view = params.get("view");
+    if (view === "compare" || view === "trace" || view === "import") out.view = view;
     if (params.get("exp")) out.exp = params.get("exp");
+    if (params.get("trace")) out.trace = params.get("trace");
     if (params.get("task")) out.task = params.get("task");
     if (params.get("trial") !== null && params.get("trial") !== "") {
       const n = Number(params.get("trial"));
@@ -1260,12 +1296,16 @@
 
   function buildHashHref(overrides) {
     const params = new URLSearchParams();
+    const view = overrides.view !== undefined ? overrides.view : state.view;
     const exp = overrides.exp !== undefined ? overrides.exp : state.selectedExpId;
+    const trace = overrides.trace !== undefined ? overrides.trace : state.selectedTracePath;
     const task = overrides.task !== undefined ? overrides.task : state.selectedTaskId;
     const trial = overrides.trial !== undefined ? overrides.trial : state.selectedTrialIndex;
     const ev = overrides.ev !== undefined ? overrides.ev : state.selectedRowKey;
     const filter = overrides.filter !== undefined ? overrides.filter : state.filterMode;
+    if (view && view !== "compare") params.set("view", view);
     if (exp) params.set("exp", exp);
+    if (trace) params.set("trace", trace);
     if (task) params.set("task", task);
     if (trial !== null && trial !== undefined) params.set("trial", String(trial));
     if (ev) params.set("ev", ev);
@@ -1280,6 +1320,10 @@
     if (location.hash !== next) {
       history.replaceState(null, "", next);
     }
+  }
+
+  function traceApiPath(tracePath) {
+    return "./api/traces/" + String(tracePath || "").split("/").map(encodeURIComponent).join("/");
   }
 
   function getActiveTask() {
@@ -1444,6 +1488,11 @@
       }
 
       const preferredExp = options.preferredExp || state.selectedExpId;
+      if (options.preferredTrace || state.selectedTracePath || state.view === "import" || state.view === "trace") {
+        state.bundleLoading = false;
+        renderAll();
+        return;
+      }
       let target = list.find(function (item) {
         return item && item.id === preferredExp;
       });
@@ -1461,19 +1510,167 @@
     }
   }
 
+  async function loadTraces(preferredTrace, preferredEv) {
+    state.traceLoading = true;
+    state.traceError = null;
+    renderDirectory();
+    try {
+      const data = await fetchJson("./api/traces");
+      state.traces = data && Array.isArray(data.traces) ? data.traces : [];
+      state.traceLoading = false;
+      const targetPath = preferredTrace || state.selectedTracePath;
+      if (targetPath && state.traces.some(function (item) { return item.path === targetPath; })) {
+        await loadStandaloneTrace(targetPath, preferredEv);
+      } else if (targetPath) {
+        state.selectedTracePath = targetPath;
+        state.traceError = "列表中未找到该 Trace 文件";
+        renderAll();
+      } else {
+        renderAll();
+      }
+    } catch (err) {
+      state.traceLoading = false;
+      state.traceError = err && err.message ? err.message : String(err);
+      renderAll();
+    }
+  }
+
+  function resetStandaloneState() {
+    state.standaloneTrace = null;
+    state.standaloneIndex = [];
+    state.standaloneByKey = new Map();
+    state.standaloneTree = null;
+    state.standaloneSummary = null;
+    state.standaloneExpandedKeys = new Set();
+    state.standaloneSearch = "";
+    state.standaloneCategoryFilter = "all";
+    state.standaloneExactTypeFilter = null;
+    state.standaloneHideNoise = false;
+    state.standaloneDetailTab = "preview";
+    state.standaloneDrawerOpen = false;
+    state.standaloneMetaOpen = false;
+  }
+
+  function syncStandaloneShellClass() {
+    if (typeof document === "undefined" || !document.body) return;
+    const isTraceRoute = state.view === "trace" || Boolean(state.standaloneTrace);
+    const activeStandalone = Boolean(state.standaloneTrace);
+    document.body.classList.toggle("is-standalone-trace", activeStandalone);
+    const shell = document.getElementById("app-shell");
+    if (shell) {
+      shell.classList.toggle("is-trace-route", isTraceRoute);
+      shell.classList.toggle("is-sidebar-collapsed", Boolean(state.sidebarCollapsed));
+      shell.classList.toggle("is-sidebar-mobile-open", Boolean(state.sidebarMobileOpen));
+    }
+    const backdrop = document.getElementById("sidebar-backdrop");
+    if (backdrop) {
+      backdrop.hidden = !state.sidebarMobileOpen;
+      backdrop.setAttribute("aria-hidden", state.sidebarMobileOpen ? "false" : "true");
+    }
+    const toggleBtn = document.getElementById("sidebar-toggle-btn");
+    if (toggleBtn) {
+      const isMobile = typeof window !== "undefined" && window.matchMedia("(max-width: 899px)").matches;
+      toggleBtn.setAttribute("aria-expanded", (isMobile ? state.sidebarMobileOpen : !state.sidebarCollapsed) ? "true" : "false");
+    }
+    if (!activeStandalone) {
+      state.standaloneDrawerOpen = false;
+    }
+    document.body.classList.toggle("is-standalone-rail-open", activeStandalone && Boolean(state.standaloneDrawerOpen));
+  }
+
+  async function loadStandaloneTrace(tracePath, preferredEv) {
+    if (!tracePath) return;
+    if (state.standaloneAbort) state.standaloneAbort.abort();
+    const controller = new AbortController();
+    state.standaloneAbort = controller;
+    state.view = "trace";
+    const prevTracePath = state.selectedTracePath;
+    state.selectedTracePath = tracePath;
+    state.selectedExpId = null;
+    state.bundle = null;
+    state.tasksIndex = [];
+    state.alignedRows = [];
+    resetStandaloneState();
+    state.traceLoading = true;
+    state.traceError = null;
+    syncStandaloneShellClass();
+    syncHash();
+    renderDirectory();
+    renderHeader();
+    renderStatusRegion();
+    try {
+      const trace = await fetchJson(traceApiPath(tracePath), controller.signal);
+      if (controller.signal.aborted) return;
+      if (!trace || typeof trace !== "object" || !Array.isArray(trace.events)) {
+        throw new Error("Trace JSON 缺少 events 数组");
+      }
+      state.standaloneTrace = trace;
+      state.traceLoading = false;
+
+      const built = buildStandaloneTraceModel(trace);
+      state.standaloneIndex = built.entries;
+      state.standaloneByKey = built.byKey;
+      state.standaloneTree = built.tree;
+      state.standaloneSummary = built.summary;
+      state.standaloneExpandedKeys = defaultExpandedStandaloneKeys(built.entries, built.tree);
+      state.alignedRows = built.entries.map(function (entry) {
+        return {
+          key: entry.key,
+          step: entry.step,
+          kind: "equal",
+          baseEv: entry.ev,
+          candEv: null,
+          bi: entry.index,
+          ci: null,
+          diff: null,
+          isFirstDiv: false,
+          isEvidence: false,
+        };
+      });
+
+      const wantEv = preferredEv !== undefined ? preferredEv : (prevTracePath === tracePath ? state.selectedRowKey : null);
+      let initialEntry = wantEv ? findStandaloneEntry(wantEv) : null;
+      if (!initialEntry && built.entries.length) {
+        initialEntry =
+          built.entries.find(function (e) { return e.kind === "user"; }) ||
+          built.entries.find(function (e) { return e.isError; }) ||
+          built.entries.find(function (e) { return !e.isNoise; }) ||
+          built.entries[0];
+      }
+      state.selectedRowKey = initialEntry ? initialEntry.key : null;
+      if (initialEntry) {
+        expandStandaloneAncestors(initialEntry.key);
+      }
+      syncHash();
+      renderAll();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      state.traceLoading = false;
+      resetStandaloneState();
+      state.traceError = err && err.message ? err.message : String(err);
+      renderAll();
+    }
+  }
+
   async function loadExperimentBundle(expId, opts) {
     const options = opts || {};
+    state.view = "compare";
     if (state.bundleAbort) state.bundleAbort.abort();
     const controller = new AbortController();
     state.bundleAbort = controller;
 
     state.selectedExpId = expId;
+    state.selectedTracePath = null;
+    resetStandaloneState();
+    state.traceError = null;
+    syncStandaloneShellClass();
     state.bundleLoading = true;
     state.bundleError = null;
     renderDirectory();
     renderHeader();
     renderStatusRegion();
     if (!state.bundle || state.bundle.id !== expId) {
+      state.rawLayerOpen = false;
       const body = document.getElementById("article-body");
       if (body) {
         clearNode(body);
@@ -1481,7 +1678,7 @@
           el("p", { className: "loading-line" }, [
             "正在读取实验 ",
             el("code", { text: expId }),
-            "……",
+            "…",
           ])
         );
       }
@@ -1589,20 +1786,81 @@
    * -------------------------------------------------------------------------- */
 
   function renderAll() {
+    syncWorkspaceRoute();
+    syncStandaloneShellClass();
     renderDirectory();
     renderHeader();
+    renderTopbarContext();
     renderStatusRegion();
     renderBody();
     renderSidenotes();
+  }
+
+  function syncWorkspaceRoute() {
+    const view = state.view === "import" ? "import" : state.view === "trace" || state.standaloneTrace ? "trace" : "compare";
+    const route = document.getElementById("route-view");
+    if (route) route.dataset.view = view;
+
+    const cmpHost = document.getElementById("compare-workspace");
+    const traceHost = document.getElementById("trace-workspace");
+    const importHost = document.getElementById("import-workspace");
+    if (cmpHost) cmpHost.hidden = view !== "compare";
+    if (traceHost) traceHost.hidden = view !== "trace";
+    if (importHost) importHost.hidden = view !== "import";
+
+    const expSec = document.getElementById("exp-dir-section");
+    const taskSec = document.getElementById("task-dir-section");
+    const traceSec = document.getElementById("trace-dir-section");
+    if (expSec) expSec.hidden = view !== "compare";
+    if (taskSec) taskSec.hidden = view !== "compare" || !state.bundle || !state.tasksIndex.length;
+    if (traceSec) traceSec.hidden = view === "compare";
+
+    const tabs = document.querySelectorAll("[data-workspace-link]");
+    for (let i = 0; i < tabs.length; i++) {
+      const tab = tabs[i];
+      const target = tab.getAttribute("data-workspace-link");
+      const active = target === view;
+      tab.classList.toggle("is-active", active);
+      if (active) tab.setAttribute("aria-current", "page");
+      else tab.removeAttribute("aria-current");
+    }
+  }
+
+  function renderTopbarContext() {
+    const ctxEl = document.getElementById("topbar-context");
+    if (!ctxEl) return;
+    if (state.view === "import") {
+      ctxEl.textContent = state.importFile ? "import · " + state.importFile.name : "import · Codex Session";
+      return;
+    }
+    if (state.view === "trace" || state.standaloneTrace) {
+      if (state.standaloneTrace) {
+        const count = Array.isArray(state.standaloneTrace.events) ? state.standaloneTrace.events.length : 0;
+        ctxEl.textContent = "trace · " + (state.standaloneTrace.trace_id || state.selectedTracePath || "—") + " · " + count + " 事件";
+      } else if (state.traceLoading && state.selectedTracePath) {
+        ctxEl.textContent = "trace · 读取中…";
+      } else {
+        ctxEl.textContent = "trace · " + state.traces.length + " 条记录";
+      }
+      return;
+    }
+    if (state.bundle) {
+      const trial = getActiveTrial();
+      const parts = ["compare", state.bundle.id || "—"];
+      if (trial) parts.push(trial.task_id + "/t" + trial.trial_index);
+      ctxEl.textContent = parts.join(" · ");
+      return;
+    }
+    ctxEl.textContent = state.listLoading ? "正在读取实验列表…" : "compare · 未选择实验";
   }
 
   function renderStatusRegion() {
     const region = document.getElementById("status-region");
     if (!region) return;
     clearNode(region);
-    if (state.listLoading) {
-      region.appendChild(el("p", { className: "muted-note", text: "正在刷新实验目录……" }));
-    } else if (state.listError) {
+    if (state.listLoading && state.view === "compare") {
+      region.appendChild(el("p", { className: "muted-note", text: "正在刷新实验目录…" }));
+    } else if (state.listError && state.view === "compare") {
       region.appendChild(
         el("div", { className: "note-strip is-bad" }, [
           "无法读取实验列表 ",
@@ -1620,7 +1878,7 @@
           }),
         ])
       );
-    } else if (state.bundleError) {
+    } else if (state.bundleError && state.view === "compare") {
       region.appendChild(
         el("div", { className: "note-strip is-bad" }, [
           "无法读取实验 ",
@@ -1641,12 +1899,48 @@
           }),
         ])
       );
+    } else if (state.traceError && state.view !== "compare") {
+      region.appendChild(
+        el("div", { className: "note-strip is-bad" }, [
+          "无法读取独立 Trace ",
+          el("code", { text: state.selectedTracePath || "" }),
+          " ",
+          state.traceError,
+          " ",
+          el("button", {
+            type: "button",
+            className: "text-btn",
+            text: "重试",
+            on: {
+              click: function () {
+                if (state.selectedTracePath) loadStandaloneTrace(state.selectedTracePath);
+                else loadTraces();
+              },
+            },
+          }),
+        ])
+      );
     }
   }
 
   function renderHeader() {
     const titleEl = document.getElementById("page-title");
     const metaEl = document.getElementById("page-meta");
+    const badgeEl = document.getElementById("cmp-header-badge");
+
+    if (state.view === "import") {
+      document.title = "导入 Codex Session · trace-attribution";
+      if (badgeEl) badgeEl.hidden = true;
+      return;
+    }
+
+    if (state.view === "trace" || state.standaloneTrace) {
+      const trace = state.standaloneTrace;
+      document.title = ((trace && trace.trace_id) || "Trace Explorer") + " · trace-attribution";
+      if (badgeEl) badgeEl.hidden = true;
+      return;
+    }
+
     if (!titleEl || !metaEl) return;
 
     if (state.bundle) {
@@ -1662,6 +1956,14 @@
               : "门禁通过（矩阵不完整）"
             : "门禁未通过"
           : "门禁未判定";
+      const gateCls =
+        gate && typeof gate.passed === "boolean"
+          ? gate.passed && comp.complete
+            ? "stx-status-ok"
+            : gate.passed
+              ? "stx-status-warn"
+              : "stx-status-bad"
+          : "stx-status-neutral";
       const countText =
         comp.expectedCount !== null
           ? comp.runCount + "/" + comp.expectedCount
@@ -1670,6 +1972,11 @@
       const heading = b.title || b.id || "未命名实验";
       titleEl.textContent = heading;
       document.title = heading + " · trace-attribution";
+      if (badgeEl) {
+        badgeEl.hidden = false;
+        badgeEl.className = "stx-status-pill " + gateCls;
+        badgeEl.textContent = gateText;
+      }
       metaEl.textContent = [
         "ID " + (b.id || "—"),
         "创建于 " + formatUtc(b.created_at),
@@ -1682,13 +1989,13 @@
             : comp.singleSidedTrialCount > 0
               ? "（不完整，含单侧试验）"
               : "（不完整）"),
-        gateText,
       ].join(" · ");
       return;
     }
 
-    titleEl.textContent = "轨迹归因实验笔记";
-    document.title = "轨迹归因实验笔记 · trace-attribution";
+    titleEl.textContent = "实验对比工作台";
+    document.title = "实验对比工作台 · trace-attribution";
+    if (badgeEl) badgeEl.hidden = true;
     if (state.listLoading || state.bundleLoading) {
       metaEl.textContent = "正在读取本地实验档案…";
     } else if (state.listError || state.bundleError) {
@@ -1704,7 +2011,8 @@
     const expListEl = document.getElementById("experiment-list");
     const taskSecEl = document.getElementById("task-dir-section");
     const taskListEl = document.getElementById("task-nav-list");
-    if (!expListEl || !taskSecEl || !taskListEl) return;
+    const traceListEl = document.getElementById("trace-nav-list");
+    if (!expListEl || !taskSecEl || !taskListEl || !traceListEl) return;
 
     clearNode(expListEl);
     if (state.listLoading && !state.experiments.length) {
@@ -1735,7 +2043,7 @@
             : item.gate_passed === false
               ? "ink-bad"
               : "ink-muted";
-        const href = buildHashHref({ exp: item.id, task: "", trial: null, ev: "" });
+        const href = buildHashHref({ view: "compare", exp: item.id, trace: "", task: "", trial: null, ev: "" });
         const link = el("a", {
           className: "dir-entry-title",
           text: item.title || item.id,
@@ -1773,18 +2081,17 @@
     }
 
     clearNode(taskListEl);
-    if (!state.bundle || !state.tasksIndex.length) {
+    if (!state.bundle || !state.tasksIndex.length || state.view !== "compare") {
       taskSecEl.hidden = true;
-      return;
-    }
-    taskSecEl.hidden = false;
-    const activeTrial = getActiveTrial();
-    for (let i = 0; i < state.tasksIndex.length; i++) {
-      const task = state.tasksIndex[i];
-      const mc = task.metricsComparison;
-      const cmpMeta = classifyTaskComparison(mc, task);
-      const statusTag = cmpMeta.shortLabel;
-      const statusCls = cmpMeta.cls;
+    } else {
+      taskSecEl.hidden = false;
+      const activeTrial = getActiveTrial();
+      for (let i = 0; i < state.tasksIndex.length; i++) {
+        const task = state.tasksIndex[i];
+        const mc = task.metricsComparison;
+        const cmpMeta = classifyTaskComparison(mc, task);
+        const statusTag = cmpMeta.shortLabel;
+        const statusCls = cmpMeta.cls;
 
       const head = el("div", { className: "dir-task-head" }, [
         el("code", { text: task.task_id }),
@@ -1831,21 +2138,441 @@
           })
         );
       }
-      taskListEl.appendChild(el("div", { className: "dir-task-group" }, [head, trialsRow]));
+        taskListEl.appendChild(el("div", { className: "dir-task-group" }, [head, trialsRow]));
+      }
+    }
+
+    clearNode(traceListEl);
+    if (state.traceLoading && !state.traces.length) {
+      traceListEl.appendChild(el("p", { className: "muted-note", text: "正在读取 Trace 列表……" }));
+    } else if (state.traceError && !state.traces.length) {
+      traceListEl.appendChild(el("p", { className: "muted-note ink-bad", text: "Trace 列表加载失败" }));
+    } else if (!state.traces.length) {
+      traceListEl.appendChild(el("p", { className: "muted-note", text: "暂无独立 Trace。" }));
+    } else {
+      for (let i = 0; i < state.traces.length; i++) {
+        const item = state.traces[i] || {};
+        const path = item.path || "";
+        const isActive = path === state.selectedTracePath;
+        const title = item.trace_id || path;
+        const meta = [
+          item.task_id || "未标注任务",
+          item.agent_version || "未标注版本",
+          typeof item.event_count === "number" ? item.event_count + " 事件" : "",
+        ].filter(Boolean).join(" · ");
+        traceListEl.appendChild(
+          el("div", { className: "dir-entry" + (isActive ? " is-active" : "") }, [
+            el("a", {
+              className: "dir-entry-title",
+              text: title,
+              attrs: { href: buildHashHref({ view: "trace", trace: path, exp: "", task: "", trial: null, ev: "" }), "aria-current": isActive ? "page" : false },
+              on: {
+                click: function (e) {
+                  e.preventDefault();
+                  loadStandaloneTrace(path);
+                  collapseMobileDrawers();
+                },
+              },
+            }),
+            el("span", { className: "dir-entry-meta", text: meta }),
+          ])
+        );
+      }
     }
   }
 
+  function formatFileSize(bytes) {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+    return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function clearImportFile() {
+    state.importFile = null;
+    state.importError = null;
+    state.importResult = null;
+    renderTopbarContext();
+    renderBody();
+  }
+
+  function setImportFile(file) {
+    if (!file) return;
+    state.importFile = file;
+    state.importError = null;
+    state.importResult = null;
+    renderTopbarContext();
+    renderBody();
+  }
+
+  async function submitCodexImport() {
+    const file = state.importFile;
+    if (!file || state.importLoading) return;
+    state.importLoading = true;
+    state.importError = null;
+    state.importResult = null;
+    renderBody();
+    try {
+      const content = await file.text();
+      const trialValue = Number(state.importTrialIndex);
+      const payload = {
+        filename: file.name,
+        content: content,
+        task_id: state.importTaskId.trim() || undefined,
+        agent_version: state.importAgentVersion.trim() || undefined,
+        trial_index: Number.isInteger(trialValue) && trialValue >= 0 ? trialValue : 0,
+      };
+      const res = await fetch("./api/traces/import/codex", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const text = await res.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch (_err) { data = null; }
+      if (!res.ok) {
+        throw new Error((data && (data.error || data.message)) || ("HTTP " + res.status));
+      }
+      state.importResult = data || {};
+      state.importLoading = false;
+      const importedPath = data && data.path;
+      if (importedPath && !state.traces.some(function (item) { return item.path === importedPath; })) {
+        state.traces = state.traces.concat([{
+          path: importedPath,
+          trace_id: data.trace_id,
+          task_id: data.task_id,
+          agent_version: data.agent_version,
+          event_count: data.event_count,
+        }]);
+      }
+      renderDirectory();
+      renderTopbarContext();
+      renderBody();
+    } catch (err) {
+      state.importLoading = false;
+      state.importError = scrubText(err && err.message ? err.message : String(err));
+      renderBody();
+    }
+  }
+
+  function renderImportWorkspace() {
+    const file = state.importFile;
+    const result = state.importResult || {};
+    const done = Boolean(state.importResult && state.importResult.path);
+    const step1Done = Boolean(file || done);
+    const step2Done = Boolean(done);
+    const step3Done = Boolean(done);
+    const step1Cls = step1Done ? "is-done" : "is-current";
+    const step2Cls = step2Done ? "is-done" : file ? "is-current" : "";
+    const step3Cls = step3Done ? "is-done" : state.importLoading ? "is-current" : "";
+
+    const stepper = el("div", { className: "import-stepper", attrs: { "aria-label": "导入步骤" } }, [
+      el("div", { className: "import-step-pill " + step1Cls }, [
+        el("span", { className: "import-step-num", text: step1Done ? "✓" : "1" }),
+        el("span", { text: "选择文件" }),
+      ]),
+      el("div", { className: "import-step-pill " + step2Cls }, [
+        el("span", { className: "import-step-num", text: step2Done ? "✓" : "2" }),
+        el("span", { text: "填写元数据" }),
+      ]),
+      el("div", { className: "import-step-pill " + step3Cls }, [
+        el("span", { className: "import-step-num", text: step3Done ? "✓" : "3" }),
+        el("span", { text: "确认导入" }),
+      ]),
+    ]);
+
+    const dropzone = el("div", {
+      className: "import-dropzone",
+      on: {
+        dragover: function (e) { e.preventDefault(); dropzone.classList.add("is-dragover"); },
+        dragleave: function () { dropzone.classList.remove("is-dragover"); },
+        drop: function (e) {
+          e.preventDefault();
+          dropzone.classList.remove("is-dragover");
+          if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) setImportFile(e.dataTransfer.files[0]);
+        },
+      },
+    }, [
+      el("strong", { text: "拖拽或选择 Codex rollout / session 文件" }),
+      el("input", {
+        type: "file",
+        className: "import-file-input",
+        attrs: { accept: ".jsonl,.ndjson,.json", "aria-label": "选择 Codex 会话文件" },
+        on: { change: function (e) { setImportFile(e.target.files && e.target.files[0]); } },
+      }),
+      el("p", { className: "import-dropzone-hint", text: "支持 .jsonl、.ndjson、.json。文件仅在本机解析并脱敏写入 data-dir/imports。" }),
+    ]);
+
+    const step1Children = [
+      el("div", { className: "import-step-head" }, [
+        el("h2", { className: "import-step-title", text: "1. 选择文件" }),
+        file
+          ? el("span", { className: "stx-status-pill stx-status-ok", text: "已选择" })
+          : el("span", { className: "stx-status-pill stx-status-neutral", text: "必选" }),
+      ]),
+      dropzone,
+    ];
+    if (file) {
+      step1Children.push(
+        el("div", { className: "import-file-meta" }, [
+          el("span", { text: file.name + (file.size ? " · " + formatFileSize(file.size) : "") }),
+          el("button", {
+            type: "button",
+            className: "stx-link-btn",
+            text: "清除重选",
+            on: { click: clearImportFile },
+          }),
+        ])
+      );
+    }
+
+    const fields = el("div", { className: "import-fields" }, [
+      el("div", { className: "import-field" }, [
+        el("label", { attrs: { for: "import-task-id" }, text: "task_id（可选）" }),
+        el("input", {
+          id: "import-task-id",
+          className: "import-input",
+          value: state.importTaskId,
+          attrs: { placeholder: "默认使用文件名" },
+          on: {
+            input: function (e) {
+              state.importTaskId = e.target.value;
+              const sum = document.getElementById("import-confirm-summary");
+              if (sum) sum.textContent = formatImportConfirmText();
+            },
+          },
+        }),
+      ]),
+      el("div", { className: "import-field" }, [
+        el("label", { attrs: { for: "import-agent-version" }, text: "agent_version（可选）" }),
+        el("input", {
+          id: "import-agent-version",
+          className: "import-input",
+          value: state.importAgentVersion,
+          attrs: { placeholder: "例如 codex-cli" },
+          on: {
+            input: function (e) {
+              state.importAgentVersion = e.target.value;
+              const sum = document.getElementById("import-confirm-summary");
+              if (sum) sum.textContent = formatImportConfirmText();
+            },
+          },
+        }),
+      ]),
+      el("div", { className: "import-field" }, [
+        el("label", { attrs: { for: "import-trial-index" }, text: "trial_index" }),
+        el("input", {
+          id: "import-trial-index",
+          className: "import-input",
+          type: "number",
+          value: String(state.importTrialIndex),
+          attrs: { min: "0", step: "1" },
+          on: {
+            input: function (e) {
+              state.importTrialIndex = e.target.value;
+              const sum = document.getElementById("import-confirm-summary");
+              if (sum) sum.textContent = formatImportConfirmText();
+            },
+          },
+        }),
+      ]),
+    ]);
+
+    function formatImportConfirmText() {
+      const fName = state.importFile ? state.importFile.name : "未选文件";
+      const tId = state.importTaskId.trim() || "默认（文件名）";
+      const ver = state.importAgentVersion.trim() || "默认";
+      const tr = Number.isInteger(Number(state.importTrialIndex)) && Number(state.importTrialIndex) >= 0 ? Number(state.importTrialIndex) : 0;
+      return "文件 " + fName + " · task_id=" + tId + " · agent_version=" + ver + " · trial_index=" + tr;
+    }
+
+    const wizardCard = el("section", { className: "import-card", attrs: { "aria-label": "Codex 导入向导" } }, [
+      stepper,
+      el("div", { className: "import-step-section" }, step1Children),
+      el("div", { className: "import-step-section" }, [
+        el("div", { className: "import-step-head" }, [
+          el("h2", { className: "import-step-title", text: "2. 填写元数据（可选）" }),
+          el("span", { className: "stx-status-pill stx-status-neutral", text: "留空使用默认值" }),
+        ]),
+        fields,
+      ]),
+      el("div", { className: "import-step-section" }, [
+        el("div", { className: "import-step-head" }, [
+          el("h2", { className: "import-step-title", text: "3. 确认导入" }),
+        ]),
+        el("div", { className: "import-confirm-bar" }, [
+          el("span", { id: "import-confirm-summary", className: "import-confirm-meta", text: formatImportConfirmText() }),
+          el("button", {
+            type: "button",
+            className: "stx-btn stx-btn-primary",
+            text: state.importLoading ? "正在解析与脱敏…" : "解析并保存 Trace",
+            attrs: { disabled: !file || state.importLoading },
+            on: { click: submitCodexImport },
+          }),
+        ]),
+      ]),
+    ]);
+
+    const children = [
+      el("header", { className: "import-header" }, [
+        el("div", { className: "cmp-header-kicker-row" }, [
+          el("span", { className: "stx-kicker", text: "CODEX IMPORT" }),
+        ]),
+        el("h1", { className: "import-title", text: "导入 Codex Session" }),
+        el("p", { className: "import-sub", text: "将本地 Codex rollout 文件转换为脱敏后的单条 Trace JSON，完成后可在 Trace Explorer 中检索事件树、工具调用与上下文变化。" }),
+      ]),
+      wizardCard,
+    ];
+
+    if (state.importError) {
+      children.push(
+        el("div", { className: "import-error-panel", role: "alert" }, [
+          el("strong", { text: "导入失败" }),
+          el("pre", { text: state.importError }),
+        ])
+      );
+    }
+
+    if (done) {
+      const openHref = buildHashHref({ view: "trace", trace: result.path, exp: "", task: "", trial: null, ev: "" });
+      const redaction = result.redaction && typeof result.redaction === "object" ? result.redaction : null;
+      const typeCounts = result.event_type_counts && typeof result.event_type_counts === "object" ? result.event_type_counts : null;
+      const summaryChildren = [
+        el("div", { className: "import-summary-head" }, [
+          el("h2", { className: "import-summary-title", text: "导入完成" }),
+          el("div", { className: "import-summary-actions" }, [
+            el("button", {
+              type: "button",
+              className: "stx-btn",
+              text: "继续导入",
+              on: { click: clearImportFile },
+            }),
+            el("a", {
+              className: "stx-btn stx-btn-primary",
+              text: "打开 Trace Explorer",
+              attrs: { href: openHref },
+              on: {
+                click: function (e) {
+                  e.preventDefault();
+                  loadStandaloneTrace(result.path);
+                },
+              },
+            }),
+          ]),
+        ]),
+        el("div", { className: "import-stat-grid" }, [
+          el("div", { className: "import-stat" }, [el("div", { className: "import-stat-k", text: "trace_id" }), el("div", { className: "import-stat-v", text: result.trace_id || "—" })]),
+          el("div", { className: "import-stat" }, [el("div", { className: "import-stat-k", text: "events" }), el("div", { className: "import-stat-v", text: String(result.event_count || 0) })]),
+          el("div", { className: "import-stat" }, [el("div", { className: "import-stat-k", text: "format" }), el("div", { className: "import-stat-v", text: result.input_format || "—" })]),
+          redaction
+            ? el("div", { className: "import-stat" }, [el("div", { className: "import-stat-k", text: "redacted" }), el("div", { className: "import-stat-v", text: String(redaction.total || 0) + " 项" })])
+            : null,
+          el("div", { className: "import-stat" }, [el("div", { className: "import-stat-k", text: "saved path" }), el("div", { className: "import-stat-v", text: result.path })]),
+        ]),
+      ];
+      if (typeCounts) {
+        const typeKeys = Object.keys(typeCounts);
+        if (typeKeys.length) {
+          summaryChildren.push(
+            el(
+              "div",
+              { className: "import-type-chips", attrs: { "aria-label": "事件类型分布" } },
+              typeKeys.map(function (k) {
+                return el("span", { className: "import-type-chip", text: k + ": " + typeCounts[k] });
+              })
+            )
+          );
+        }
+      }
+      children.push(el("section", { className: "import-summary-card" }, summaryChildren));
+    }
+
+    return el("div", { className: "import-workspace" }, children);
+  }
+
+  function renderTraceWorkspaceEmpty() {
+    return el("div", { className: "stx-empty-state" }, [
+      el("div", { className: "stx-empty-card" }, [
+        el("h1", { text: "Trace Explorer" }),
+        el("p", {
+          text: state.traces.length
+            ? "从左侧 Trace Library 选择一条独立 Trace 查看事件树、时间流与脱敏详情。"
+            : "当前目录暂无独立 Trace JSON。可以先导入本地 Codex Session 文件。",
+        }),
+        el("div", { className: "stx-empty-card-actions" }, [
+          el("a", {
+            className: "stx-btn stx-btn-primary",
+            text: "导入 Codex Session",
+            attrs: { href: buildHashHref({ view: "import", trace: "", exp: "", task: "", trial: null, ev: "" }) },
+            on: {
+              click: function (e) {
+                e.preventDefault();
+                switchWorkspace("import");
+              },
+            },
+          }),
+          el("button", {
+            type: "button",
+            className: "stx-btn",
+            text: "刷新 Trace Library",
+            on: {
+              click: function () {
+                loadTraces(state.selectedTracePath, state.selectedRowKey);
+              },
+            },
+          }),
+        ]),
+      ]),
+    ]);
+  }
+
   function renderBody() {
+    const view = state.view === "import" ? "import" : state.view === "trace" || state.standaloneTrace ? "trace" : "compare";
+
+    if (view === "import") {
+      const importHost = document.getElementById("import-workspace");
+      if (importHost) {
+        clearNode(importHost);
+        importHost.appendChild(renderImportWorkspace());
+      }
+      return;
+    }
+
+    if (view === "trace") {
+      const traceHost = document.getElementById("trace-workspace");
+      if (!traceHost) return;
+      clearNode(traceHost);
+      if (state.traceLoading && !state.standaloneTrace && state.selectedTracePath) {
+        traceHost.appendChild(
+          el("div", { className: "stx-empty-state" }, [
+            el("div", { className: "stx-empty-card" }, [
+              el("h1", { text: "正在读取 Trace…" }),
+              el("p", { className: "mono", text: state.selectedTracePath }),
+            ]),
+          ])
+        );
+        return;
+      }
+      if (state.standaloneTrace) {
+        traceHost.appendChild(renderStandaloneTraceSection(state.standaloneTrace));
+        return;
+      }
+      traceHost.appendChild(renderTraceWorkspaceEmpty());
+      return;
+    }
+
     const body = document.getElementById("article-body");
     if (!body) return;
     clearNode(body);
 
     if (state.listLoading && !state.experiments.length) {
       body.appendChild(
-        el("p", { className: "loading-line" }, [
-          "正在读取 ",
-          el("code", { text: "GET /api/experiments" }),
-          "……",
+        el("div", { className: "cmp-layer" }, [
+          el("p", { className: "loading-line" }, [
+            "正在读取 ",
+            el("code", { text: "GET /api/experiments" }),
+            "…",
+          ]),
         ])
       );
       return;
@@ -1853,17 +2580,17 @@
 
     if (state.listError && !state.experiments.length) {
       body.appendChild(
-        el("section", { className: "nb-section" }, [
+        el("section", { className: "cmp-layer" }, [
           el("h2", { className: "section-heading", text: "无法连接实验接口" }),
           el("p", {
             className: "prose",
             text: "未能读取 GET /api/experiments，请确认本地只读服务已启动。",
           }),
           el("pre", { text: state.listError }),
-          el("p", { className: "prose" }, [
+          el("div", { className: "details-actions" }, [
             el("button", {
               type: "button",
-              className: "text-btn",
+              className: "stx-btn stx-btn-primary",
               text: "重新请求实验列表",
               on: {
                 click: function () {
@@ -1879,23 +2606,33 @@
 
     if (!state.experiments.length) {
       body.appendChild(
-        el("section", { className: "nb-section" }, [
+        el("section", { className: "cmp-layer" }, [
           el("h2", { className: "section-heading", text: "暂无实验记录" }),
           el("p", {
             className: "prose",
-            text: "当前目录暂无实验记录，生成 out/live/<id>/ 后点击刷新即可查看。",
+            text: "当前目录暂无实验记录。生成实验目录后点击刷新，或切换到 Trace Explorer / 导入 Codex 查看单条轨迹。",
           }),
           el("pre", {
-            text: "python -m trace_attribution.cli serve --data-dir out/live --host 127.0.0.1 --port 8765",
+            text: "python -m trace_attribution.cli serve --data-dir out --host 127.0.0.1 --port 8765",
           }),
-          el("p", { className: "prose" }, [
+          el("div", { className: "details-actions" }, [
             el("button", {
               type: "button",
-              className: "text-btn",
+              className: "stx-btn stx-btn-primary",
               text: "刷新目录",
               on: {
                 click: function () {
                   loadExperiments();
+                },
+              },
+            }),
+            el("button", {
+              type: "button",
+              className: "stx-btn",
+              text: "导入 Codex Session",
+              on: {
+                click: function () {
+                  switchWorkspace("import");
                 },
               },
             }),
@@ -1907,10 +2644,12 @@
 
     if (state.bundleLoading && !state.bundle) {
       body.appendChild(
-        el("p", { className: "loading-line" }, [
-          "正在读取 ",
-          el("code", { text: "GET /api/experiments/" + (state.selectedExpId || "") }),
-          "……",
+        el("div", { className: "cmp-layer" }, [
+          el("p", { className: "loading-line" }, [
+            "正在读取 ",
+            el("code", { text: "GET /api/experiments/" + (state.selectedExpId || "") }),
+            "…",
+          ]),
         ])
       );
       return;
@@ -1918,7 +2657,7 @@
 
     if (state.bundleError || !state.bundle) {
       body.appendChild(
-        el("section", { className: "nb-section" }, [
+        el("section", { className: "cmp-layer" }, [
           el("h2", { className: "section-heading", text: "实验数据加载失败" }),
           el("p", {
             className: "prose",
@@ -1931,26 +2670,2544 @@
     }
 
     const b = state.bundle;
-    body.appendChild(renderOverviewSection(b));
-    body.appendChild(renderMetricsSection(b));
-    body.appendChild(renderPairedTraceSection(b));
-    body.appendChild(renderAssertionsSection(b));
-    body.appendChild(renderAttributionSection(b));
-    body.appendChild(renderManifestSection(b));
-    body.appendChild(renderRawSection(b));
+    body.appendChild(renderConclusionLayer(b));
+    body.appendChild(renderEvidenceLayer(b));
+    body.appendChild(renderRawLayer(b));
   }
 
-  function renderOverviewSection(b) {
-    const prov = b.provenance || {};
-    const cfg = b.config || {};
-    const comp = computeCompleteness(b);
-    const lf = b.langfuse || {};
-    const warnings = Array.isArray(b.warnings) ? b.warnings : [];
+  /* --------------------------------------------------------------------------
+   * Standalone Trace Explorer Helpers & Renderer (isolated from experiment UI)
+   * -------------------------------------------------------------------------- */
 
-    const sec = el("section", { id: "sec-overview", className: "nb-section" }, [
-      el("h2", { className: "section-heading", text: "运行来源与完整性" }),
+  const STX_NOISE_TYPES = new Set([
+    "agent.item_completed",
+    "agent.token_count",
+    "agent.token_usage_record",
+    "agent.turn_context",
+    "agent.world_state",
+    "agent.thread_settings_applied",
+    "agent.configuration_update",
+    "agent.inter_agent_communication_metadata",
+  ]);
+
+  const STX_REASONING_TYPE_RE = /(?:^|[._/:-])(?:reasoning|agent_reasoning|thinking|thought|redacted_thinking|cot|chain_of_thought)(?:$|[._/:-])/i;
+  const STX_REASONING_HIDDEN_TEXT = "[已隐藏私有推理字段]";
+  const STX_REASONING_BLOCKED_KEYS = new Set([
+    "text",
+    "content",
+    "summary",
+    "message",
+    "output",
+    "response",
+    "final_response",
+    "result",
+    "raw",
+    "thought",
+    "thinking",
+    "reasoning",
+    "reasoning_content",
+    "chain_of_thought",
+    "thought_signature",
+    "private_thought",
+    "internal_reasoning",
+    "hidden_reasoning",
+    "cot",
+  ]);
+
+  const STX_KIND_META = {
+    user: { label: "USER", zh: "用户消息", category: "conversation", cls: "stx-kind-user" },
+    assistant: { label: "ASSISTANT", zh: "助手消息", category: "conversation", cls: "stx-kind-assistant" },
+    generation: { label: "MODEL", zh: "模型生成", category: "conversation", cls: "stx-kind-assistant" },
+    tool_call: { label: "TOOL CALL", zh: "工具调用", category: "tool", cls: "stx-kind-tool-call" },
+    tool_result: { label: "TOOL RESULT", zh: "工具结果", category: "tool", cls: "stx-kind-tool-result" },
+    command: { label: "COMMAND", zh: "命令执行", category: "tool", cls: "stx-kind-command" },
+    file_change: { label: "FILE CHANGE", zh: "文件变更", category: "tool", cls: "stx-kind-file" },
+    reasoning: { label: "REASONING", zh: "私有推理", category: "reasoning", cls: "stx-kind-reasoning" },
+    error: { label: "ERROR", zh: "错误", category: "error", cls: "stx-kind-error" },
+    lifecycle: { label: "SPAN", zh: "生命周期", category: "lifecycle", cls: "stx-kind-lifecycle" },
+    noise: { label: "META", zh: "运行元信息", category: "noise", cls: "stx-kind-noise" },
+    other: { label: "EVENT", zh: "事件", category: "other", cls: "stx-kind-other" },
+  };
+
+  const STX_SUMMARY_ORDER = [
+    { key: "user", label: "user" },
+    { key: "assistant", label: "assistant" },
+    { key: "generation", label: "model" },
+    { key: "tool_call", label: "tool.call" },
+    { key: "tool_result", label: "tool.result" },
+    { key: "command", label: "command" },
+    { key: "file_change", label: "file.change" },
+    { key: "reasoning", label: "reasoning" },
+    { key: "error", label: "error" },
+  ];
+
+  function classifyStandaloneEvent(ev) {
+    const typeRaw = ev && typeof ev.type === "string" ? ev.type.trim() : "";
+    const lower = typeRaw.toLowerCase();
+    const outcome = ev && typeof ev.outcome === "string" ? ev.outcome.trim().toLowerCase() : "";
+    const isErrOutcome = outcome === "error" || outcome === "timeout" || outcome === "failed" || outcome === "fail";
+
+    let kind = "other";
+    if (lower === "user.message" || lower === "user_message" || lower === "user/message") {
+      kind = "user";
+    } else if (
+      lower === "assistant.message" ||
+      lower === "assistant_message" ||
+      lower === "assistant/message" ||
+      lower === "agent.message" ||
+      lower === "agent_message" ||
+      lower === "model.message"
+    ) {
+      kind = "assistant";
+    } else if (lower === "model.generation") {
+      kind = "generation";
+    } else if (lower === "tool.call" || lower === "tool_call" || lower === "mcp_tool_call" || lower === "function_call") {
+      kind = "tool_call";
+    } else if (lower === "tool.result" || lower === "tool_result" || lower === "mcp_tool_result" || lower === "function_call_output") {
+      kind = "tool_result";
+    } else if (lower === "command.execution" || lower === "command_execution" || lower === "shell_command" || lower === "exec_command") {
+      kind = "command";
+    } else if (lower === "file.change" || lower === "file_change" || lower === "patch_apply") {
+      kind = "file_change";
+    } else if (STX_REASONING_TYPE_RE.test(lower)) {
+      kind = "reasoning";
+    } else if (lower === "error" || lower === "agent.error" || lower === "runtime.error") {
+      kind = "error";
+    } else if (
+      lower === "session.start" ||
+      lower === "session.end" ||
+      lower === "turn.start" ||
+      lower === "turn.end" ||
+      lower === "step.start" ||
+      lower === "step.end"
+    ) {
+      kind = "lifecycle";
+    } else if (STX_NOISE_TYPES.has(lower)) {
+      kind = "noise";
+    }
+
+    const meta = STX_KIND_META[kind] || STX_KIND_META.other;
+    const isError = kind === "error" || isErrOutcome;
+    const isNoise = kind === "noise" && !isError;
+    const isReasoning = kind === "reasoning";
+    return {
+      kind: kind,
+      label: meta.label,
+      zh: meta.zh,
+      category: meta.category,
+      cls: meta.cls,
+      type: typeRaw || "event",
+      isError: isError,
+      isNoise: isNoise,
+      isReasoning: isReasoning,
+    };
+  }
+
+  function scrubReasoningPayloadValue(value, stats, depth) {
+    if (depth === undefined) depth = 0;
+    if (depth > 8) return value;
+    if (!value || typeof value !== "object") return value;
+    if (Array.isArray(value)) {
+      return value.map(function (item) {
+        return scrubReasoningPayloadValue(item, stats, depth + 1);
+      });
+    }
+    const out = {};
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const lower = k.toLowerCase();
+      const v = value[k];
+      if (STX_REASONING_BLOCKED_KEYS.has(lower) && v !== null && v !== undefined && v !== "") {
+        if (stats) stats.hiddenReasoningCount = (stats.hiddenReasoningCount || 0) + 1;
+        out[k] = STX_REASONING_HIDDEN_TEXT;
+        continue;
+      }
+      out[k] = scrubReasoningPayloadValue(v, stats, depth + 1);
+    }
+    return out;
+  }
+
+  function scrubStandaloneEventPayload(ev, stats) {
+    const rawPayload = ev && ev.payload && typeof ev.payload === "object" ? ev.payload : {};
+    const localStats = stats || { hiddenReasoningCount: 0, redactedSecretCount: 0 };
+    const cls = classifyStandaloneEvent(ev);
+    let scrubbed = scrubForDisplay(rawPayload, localStats);
+    if (cls.isReasoning) {
+      scrubbed = scrubReasoningPayloadValue(scrubbed, localStats, 0);
+      if (localStats.hiddenReasoningCount === 0 && rawPayload.redacted === true) {
+        localStats.hiddenReasoningCount = 1;
+      }
+    }
+    return scrubbed;
+  }
+
+  function scrubStandaloneTraceForExport(trace) {
+    if (!trace || typeof trace !== "object") return scrubForDisplay(trace);
+    const out = {};
+    const keys = Object.keys(trace);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === "events" && Array.isArray(trace.events)) {
+        out.events = trace.events.map(function (ev) {
+          if (!ev || typeof ev !== "object") return scrubForDisplay(ev);
+          const evCopy = scrubForDisplay(ev);
+          evCopy.payload = scrubStandaloneEventPayload(ev);
+          return evCopy;
+        });
+      } else {
+        out[k] = scrubForDisplay(trace[k]);
+      }
+    }
+    return out;
+  }
+
+  function parseEventTimestampMs(ev) {
+    if (!ev || typeof ev.timestamp !== "string" || !ev.timestamp.trim()) return null;
+    const ms = Date.parse(ev.timestamp);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  function formatRelOffset(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "—";
+    if (ms < 1000) return "+" + Math.round(ms) + "ms";
+    const totalSec = ms / 1000;
+    if (totalSec < 60) return "+" + totalSec.toFixed(totalSec < 10 ? 2 : 1) + "s";
+    const wholeSec = Math.floor(totalSec);
+    const hrs = Math.floor(wholeSec / 3600);
+    const mins = Math.floor((wholeSec % 3600) / 60);
+    const secs = wholeSec % 60;
+    const pad = function (n) { return String(n).padStart(2, "0"); };
+    if (hrs > 0) return "+" + hrs + ":" + pad(mins) + ":" + pad(secs);
+    return "+" + pad(mins) + ":" + pad(secs);
+  }
+
+  function formatSpanDuration(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "未记录";
+    if (ms < 1000) return Math.round(ms) + " ms";
+    const totalSec = ms / 1000;
+    if (totalSec < 60) return totalSec.toFixed(2) + " s";
+    const wholeSec = Math.round(totalSec);
+    const hrs = Math.floor(wholeSec / 3600);
+    const mins = Math.floor((wholeSec % 3600) / 60);
+    const secs = wholeSec % 60;
+    if (hrs > 0) return hrs + "h " + mins + "m " + secs + "s";
+    return mins + "m " + secs + "s";
+  }
+
+  function formatCompactClock(iso) {
+    if (!iso || typeof iso !== "string") return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const pad = function (n) { return String(n).padStart(2, "0"); };
+    return (
+      pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + ":" + pad(d.getUTCSeconds()) +
+      "." + String(d.getUTCMilliseconds()).padStart(3, "0")
+    );
+  }
+
+  function stxCompactText(val, maxLen) {
+    const limit = maxLen === undefined ? 120 : maxLen;
+    if (val === undefined || val === null) return "";
+    let str;
+    if (typeof val === "string") {
+      str = val.replace(/\s+/g, " ").trim();
+    } else {
+      try {
+        str = JSON.stringify(val);
+      } catch (_err) {
+        str = String(val);
+      }
+    }
+    if (str.length > limit) return str.slice(0, limit - 1) + "…";
+    return str;
+  }
+
+  function stxExtractFilePaths(p) {
+    const paths = [];
+    if (!p || typeof p !== "object") return paths;
+    if (Array.isArray(p.paths)) {
+      for (let i = 0; i < p.paths.length; i++) {
+        if (p.paths[i]) paths.push(String(p.paths[i]));
+      }
+    }
+    if (!paths.length && Array.isArray(p.changes)) {
+      for (let i = 0; i < p.changes.length; i++) {
+        const c = p.changes[i];
+        if (typeof c === "string" && c) paths.push(c);
+        else if (c && typeof c === "object" && (c.path || c.file)) {
+          paths.push(String(c.path || c.file));
+        }
+      }
+    } else if (!paths.length && p.changes && typeof p.changes === "object") {
+      Object.keys(p.changes).forEach(function (k) {
+        if (k) paths.push(k);
+      });
+    }
+    return paths;
+  }
+
+  function stxSumUsage(usage) {
+    if (!usage || typeof usage !== "object") return null;
+    if (typeof usage.total_tokens === "number" && Number.isFinite(usage.total_tokens)) {
+      return usage.total_tokens;
+    }
+    let total = 0;
+    let seen = false;
+    const keys = ["input_tokens", "output_tokens", "prompt_tokens", "completion_tokens"];
+    for (let i = 0; i < keys.length; i++) {
+      const v = usage[keys[i]];
+      if (typeof v === "number" && Number.isFinite(v)) {
+        total += v;
+        seen = true;
+      }
+    }
+    return seen ? total : null;
+  }
+
+  function summarizeStandaloneEvent(ev, clsInput, cleanPayloadInput) {
+    const cls = clsInput || classifyStandaloneEvent(ev);
+    const p = cleanPayloadInput !== undefined ? cleanPayloadInput : scrubStandaloneEventPayload(ev);
+    const payload = p && typeof p === "object" ? p : {};
+
+    let title = cls.type;
+    let subtype = "";
+    let preview = "";
+
+    if (cls.kind === "reasoning") {
+      subtype = payload.phase ? String(payload.phase) : "";
+      preview = "已隐藏私有推理内容" + (payload.reason ? " (" + String(payload.reason) + ")" : "");
+      return { title: "reasoning", subtype: subtype, preview: preview };
+    }
+
+    if (cls.kind === "user") {
+      const txt = payload.text || payload.message || payload.content || payload.input || "";
+      preview = stxCompactText(txt, 140) || "（空用户消息）";
+      return { title: cls.type, subtype: payload.phase ? String(payload.phase) : "", preview: preview };
+    }
+
+    if (cls.kind === "assistant" || cls.kind === "generation") {
+      subtype = payload.model ? String(payload.model) : (payload.phase ? String(payload.phase) : "");
+      const txt = payload.text || payload.output || payload.response || payload.content || payload.message || "";
+      preview = stxCompactText(txt, 140) || (payload.input ? "in: " + stxCompactText(payload.input, 120) : "（空输出）");
+      return { title: cls.type, subtype: subtype, preview: preview };
+    }
+
+    if (cls.kind === "command") {
+      const cmd = payload.command || (payload.args && payload.args.command) || "";
+      const exitPart = payload.exit_code !== undefined && payload.exit_code !== null ? "exit " + payload.exit_code : "";
+      subtype = [payload.phase, exitPart].filter(Boolean).join(" · ");
+      const out = payload.error || payload.stderr || payload.output || "";
+      preview = cmd
+        ? "$ " + stxCompactText(cmd, 110) + (out ? "  →  " + stxCompactText(out, 60) : "")
+        : stxCompactText(out, 130) || "命令执行";
+      return { title: "command", subtype: subtype, preview: preview };
+    }
+
+    if (cls.kind === "tool_call") {
+      const toolName = payload.tool || payload.name || payload.tool_name || "tool";
+      subtype = payload.server ? String(payload.server) + "/" + String(toolName) : String(toolName);
+      const argsVal = payload.arguments !== undefined ? payload.arguments : (payload.args !== undefined ? payload.args : payload.input);
+      preview = argsVal !== undefined ? stxCompactText(argsVal, 130) : (payload.call_id ? "call_id=" + String(payload.call_id) : "");
+      return { title: String(toolName), subtype: payload.server ? String(payload.server) : "", preview: preview };
+    }
+
+    if (cls.kind === "tool_result") {
+      const toolName = payload.tool || payload.name || "";
+      subtype = toolName ? String(toolName) : (payload.phase ? String(payload.phase) : "");
+      if (payload.error !== undefined && payload.error !== null && payload.error !== "") {
+        preview = "error: " + stxCompactText(payload.error, 130);
+      } else {
+        const resVal = payload.result !== undefined ? payload.result : payload.output;
+        preview = resVal !== undefined ? stxCompactText(resVal, 130) : "（无返回值）";
+      }
+      return { title: toolName ? String(toolName) + " result" : cls.type, subtype: payload.server ? String(payload.server) : "", preview: preview };
+    }
+
+    if (cls.kind === "file_change") {
+      const paths = stxExtractFilePaths(payload);
+      subtype = paths.length ? (paths.length === 1 ? paths[0] : paths.length + " 个文件") : (payload.phase ? String(payload.phase) : "");
+      if (paths.length) {
+        const kinds = Array.isArray(payload.changes)
+          ? payload.changes.map(function (c) {
+              if (c && typeof c === "object" && c.path) {
+                return (c.kind ? String(c.kind) + " " : "") + String(c.path);
+              }
+              return "";
+            }).filter(Boolean)
+          : [];
+        preview = stxCompactText(kinds.length ? kinds.join(", ") : paths.join(", "), 140);
+      } else if (payload.diff || payload.patch) {
+        preview = stxCompactText(payload.diff || payload.patch, 140);
+      } else {
+        preview = "文件变更";
+      }
+      return { title: "file.change", subtype: paths.length ? paths.length + " files" : "", preview: preview };
+    }
+
+    if (cls.kind === "error") {
+      const code = payload.error_code || payload.code || payload.http_status || payload.status_code || "";
+      subtype = code ? String(code) : (payload.phase ? String(payload.phase) : "");
+      const errVal = payload.error !== undefined ? payload.error : payload.message;
+      preview = stxCompactText(errVal, 140) || "错误事件";
+      return { title: cls.type, subtype: subtype, preview: preview };
+    }
+
+    if (cls.kind === "lifecycle") {
+      const parts = [];
+      if (payload.model) parts.push("model=" + payload.model);
+      if (payload.cli_version) parts.push(payload.cli_version);
+      if (payload.turn !== undefined) parts.push("turn=" + payload.turn);
+      if (payload.step !== undefined) parts.push("step=" + payload.step);
+      if (payload.reason) parts.push("reason=" + payload.reason);
+      const uValRaw = stxSumUsage(ev && ev.usage);
+      const uVal = uValRaw !== null ? uValRaw : stxSumUsage(payload.usage);
+      if (uVal !== null) parts.push(uVal + " tok");
+      if (!parts.length && payload.session_id) parts.push("session=" + stxCompactText(payload.session_id, 24));
+      return { title: cls.type, subtype: payload.codex_type && payload.codex_type !== cls.type ? String(payload.codex_type) : "", preview: parts.join(" · ") };
+    }
+
+    // Generic / noise / other events
+    if (payload.codex_type) subtype = String(payload.codex_type);
+    const rawFallback = payload.raw && typeof payload.raw === "object" ? payload.raw : payload;
+    const keys = Object.keys(rawFallback).filter(function (k) {
+      return k !== "codex_type" && k !== "item_type" && k !== "phase";
+    });
+    if (payload.text !== undefined) preview = stxCompactText(payload.text, 120);
+    else if (payload.query !== undefined) preview = "query=" + stxCompactText(payload.query, 100);
+    else if (rawFallback.query !== undefined) preview = "query=" + stxCompactText(rawFallback.query, 100);
+    else if (keys.length) {
+      preview = keys.slice(0, 3).map(function (k) {
+        return k + "=" + stxCompactText(rawFallback[k], 34);
+      }).join(" · ");
+    }
+    return { title: title, subtype: subtype, preview: preview || "无摘要" };
+  }
+
+  function buildStandaloneEventTree(entries) {
+    const nodesByKey = new Map();
+    const order = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      nodesByKey.set(e.key, {
+        key: e.key,
+        entry: e,
+        parentKey: null,
+        children: [],
+        depth: 0,
+        descendantCount: 0,
+        hasErrorInSubtree: e.isError,
+      });
+      order.push(e.key);
+    }
+
+    const roots = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const node = nodesByKey.get(e.key);
+      const wantParentKey = e.parentKey;
+      if (wantParentKey && wantParentKey !== e.key && nodesByKey.has(wantParentKey)) {
+        // Guard against cycles in malformed parent_event_id chains.
+        let cursor = wantParentKey;
+        let createsCycle = false;
+        const guard = new Set([e.key]);
+        while (cursor) {
+          if (guard.has(cursor)) {
+            createsCycle = true;
+            break;
+          }
+          guard.add(cursor);
+          const pNode = nodesByKey.get(cursor);
+          cursor = pNode ? pNode.parentKey : null;
+        }
+        if (!createsCycle) {
+          const parentNode = nodesByKey.get(wantParentKey);
+          node.parentKey = wantParentKey;
+          parentNode.children.push(node);
+          continue;
+        }
+      }
+      roots.push(node);
+    }
+
+    // Compute depth, descendantCount, and hasErrorInSubtree iteratively (safe against deep chains).
+    const flatStack = [];
+    for (let i = roots.length - 1; i >= 0; i--) {
+      flatStack.push({ node: roots[i], depth: 0 });
+    }
+    const postOrder = [];
+    while (flatStack.length) {
+      const item = flatStack.pop();
+      item.node.depth = item.depth;
+      postOrder.push(item.node);
+      const kids = item.node.children;
+      for (let i = kids.length - 1; i >= 0; i--) {
+        flatStack.push({ node: kids[i], depth: item.depth + 1 });
+      }
+    }
+    for (let i = postOrder.length - 1; i >= 0; i--) {
+      const n = postOrder[i];
+      let desc = 0;
+      let err = n.entry.isError;
+      for (let j = 0; j < n.children.length; j++) {
+        desc += 1 + n.children[j].descendantCount;
+        if (n.children[j].hasErrorInSubtree) err = true;
+      }
+      n.descendantCount = desc;
+      n.hasErrorInSubtree = err;
+    }
+
+    return {
+      roots: roots,
+      nodesByKey: nodesByKey,
+      order: order,
+    };
+  }
+
+  function buildStandaloneTraceModel(trace) {
+    const rawEvents = trace && Array.isArray(trace.events) ? trace.events : [];
+    const seenKeys = new Set();
+    const firstKeyByEventId = new Map();
+    const rawKeys = [];
+
+    for (let i = 0; i < rawEvents.length; i++) {
+      const ev = rawEvents[i] || {};
+      const baseKey = ev.event_id ? String(ev.event_id) : "standalone-" + i;
+      let key = baseKey;
+      if (seenKeys.has(key)) {
+        let suffix = 2;
+        while (seenKeys.has(baseKey + "#" + suffix)) suffix++;
+        key = baseKey + "#" + suffix;
+      }
+      seenKeys.add(key);
+      rawKeys.push(key);
+      if (ev.event_id && !firstKeyByEventId.has(String(ev.event_id))) {
+        firstKeyByEventId.set(String(ev.event_id), key);
+      }
+    }
+
+    let minTs = null;
+    let maxTs = null;
+    const rawTs = [];
+    for (let i = 0; i < rawEvents.length; i++) {
+      const t = parseEventTimestampMs(rawEvents[i]);
+      rawTs.push(t);
+      if (t !== null) {
+        if (minTs === null || t < minTs) minTs = t;
+        if (maxTs === null || t > maxTs) maxTs = t;
+      }
+    }
+    const spanMs = minTs !== null && maxTs !== null && maxTs >= minTs ? maxTs - minTs : null;
+
+    const entries = [];
+    const byKey = new Map();
+    const kindCounts = {};
+    let noiseCount = 0;
+    let errorCount = 0;
+    let reasoningCount = 0;
+    let totalRedactedSecrets = 0;
+    let totalHiddenReasoning = 0;
+
+    for (let i = 0; i < rawEvents.length; i++) {
+      const ev = rawEvents[i] || {};
+      const key = rawKeys[i];
+      const cls = classifyStandaloneEvent(ev);
+      const localStats = { hiddenReasoningCount: 0, redactedSecretCount: 0 };
+      const cleanPayload = scrubStandaloneEventPayload(ev, localStats);
+      totalRedactedSecrets += localStats.redactedSecretCount;
+      totalHiddenReasoning += localStats.hiddenReasoningCount;
+
+      const summary = summarizeStandaloneEvent(ev, cls, cleanPayload);
+      const parentKey = ev.parent_event_id ? (firstKeyByEventId.get(String(ev.parent_event_id)) || null) : null;
+      const tsMs = rawTs[i];
+      const relMs = tsMs !== null && minTs !== null ? tsMs - minTs : null;
+      const timelinePct = relMs !== null && spanMs !== null && spanMs > 0 ? Math.min(100, Math.max(0, (relMs / spanMs) * 100)) : null;
+
+      kindCounts[cls.kind] = (kindCounts[cls.kind] || 0) + 1;
+      if (cls.isNoise) noiseCount++;
+      if (cls.isError) errorCount++;
+      if (cls.isReasoning) reasoningCount++;
+
+      // Build search haystack exclusively from redacted/safe strings so probing cannot leak secrets or private reasoning.
+      const searchParts = [
+        key,
+        ev.event_id || "",
+        ev.source || "",
+        cls.type,
+        cls.label,
+        cls.zh,
+        ev.outcome || "",
+        summary.title,
+        summary.subtype,
+        summary.preview,
+      ];
+      if (!cls.isReasoning && cleanPayload && typeof cleanPayload === "object") {
+        if (cleanPayload.tool) searchParts.push(String(cleanPayload.tool));
+        if (cleanPayload.server) searchParts.push(String(cleanPayload.server));
+        if (cleanPayload.command) searchParts.push(String(cleanPayload.command));
+        if (cleanPayload.call_id) searchParts.push(String(cleanPayload.call_id));
+        if (cleanPayload.model) searchParts.push(String(cleanPayload.model));
+        if (cleanPayload.paths && Array.isArray(cleanPayload.paths)) searchParts.push(cleanPayload.paths.join(" "));
+      }
+
+      const entry = {
+        key: key,
+        index: i,
+        step: typeof ev.seq === "number" && Number.isFinite(ev.seq) ? ev.seq : i + 1,
+        ev: ev,
+        parentKey: parentKey,
+        kind: cls.kind,
+        cls: cls.cls,
+        label: cls.label,
+        zh: cls.zh,
+        category: cls.category,
+        type: cls.type,
+        isError: cls.isError,
+        isNoise: cls.isNoise,
+        isReasoning: cls.isReasoning,
+        title: summary.title,
+        subtype: summary.subtype,
+        preview: summary.preview,
+        cleanPayload: cleanPayload,
+        redactedSecretCount: localStats.redactedSecretCount,
+        hiddenReasoningCount: localStats.hiddenReasoningCount,
+        usageTokens: stxSumUsage(ev.usage),
+        tsMs: tsMs,
+        relMs: relMs,
+        timelinePct: timelinePct,
+        searchText: searchParts.join(" ").toLowerCase(),
+      };
+      entries.push(entry);
+      byKey.set(key, entry);
+    }
+
+    const tree = buildStandaloneEventTree(entries);
+    const meta = trace && trace.metadata && typeof trace.metadata === "object" ? trace.metadata : {};
+    const prov = meta.provenance && typeof meta.provenance === "object" ? meta.provenance : {};
+    const envCfg = trace && trace.environment_config && typeof trace.environment_config === "object" ? trace.environment_config : {};
+    const codexMeta = meta.codex && typeof meta.codex === "object" ? meta.codex : {};
+    const eventUsageTotals = sumTraceUsage(trace);
+    const usageTotals = eventUsageTotals || (codexMeta.usage && typeof codexMeta.usage === "object" ? codexMeta.usage : null);
+    const usageSource = eventUsageTotals ? "events" : (usageTotals ? "metadata" : "none");
+    const durationMs = typeof meta.duration_ms === "number" && Number.isFinite(meta.duration_ms) ? meta.duration_ms : null;
+
+    return {
+      entries: entries,
+      byKey: byKey,
+      tree: tree,
+      summary: {
+        eventCount: entries.length,
+        kindCounts: kindCounts,
+        noiseCount: noiseCount,
+        errorCount: errorCount,
+        reasoningCount: reasoningCount,
+        redactedSecretCount: totalRedactedSecrets,
+        hiddenReasoningCount: totalHiddenReasoning,
+        spanMs: spanMs,
+        durationMs: durationMs,
+        minTs: minTs,
+        maxTs: maxTs,
+        model: prov.model || envCfg.model || "",
+        harness: prov.harness || (meta.adapter && meta.adapter.name) || envCfg.source || "",
+        cliVersion: envCfg.cli_version || "",
+        usageTotals: usageTotals,
+        usageSource: usageSource,
+        finalResponse: meta.final_response || (trace && trace.final_state && trace.final_state.final_response) || "",
+      },
+    };
+  }
+
+  function defaultExpandedStandaloneKeys(entries, tree) {
+    const expanded = new Set();
+    if (!tree || !entries.length) return expanded;
+    if (entries.length <= 80) {
+      tree.nodesByKey.forEach(function (node) {
+        if (node.children.length) expanded.add(node.key);
+      });
+      return expanded;
+    }
+    // For long traces, expand root spans so turn structure is immediately readable without flooding the tree.
+    tree.roots.forEach(function (root) {
+      if (root.children.length) expanded.add(root.key);
+      root.children.forEach(function (child) {
+        if (child.children.length > 0 && child.children.length <= 12) {
+          expanded.add(child.key);
+        }
+      });
+    });
+    return expanded;
+  }
+
+  function findStandaloneEntry(keyOrEventId) {
+    if (!keyOrEventId) return null;
+    if (state.standaloneByKey.has(keyOrEventId)) return state.standaloneByKey.get(keyOrEventId);
+    for (let i = 0; i < state.standaloneIndex.length; i++) {
+      const e = state.standaloneIndex[i];
+      if (e.ev && e.ev.event_id === keyOrEventId) return e;
+    }
+    return null;
+  }
+
+  function expandStandaloneAncestors(key) {
+    if (!state.standaloneTree || !key) return;
+    let node = state.standaloneTree.nodesByKey.get(key);
+    while (node && node.parentKey) {
+      state.standaloneExpandedKeys.add(node.parentKey);
+      node = state.standaloneTree.nodesByKey.get(node.parentKey);
+    }
+  }
+
+  function filterStandaloneEvents(entries, opts) {
+    const options = opts || {};
+    const search = typeof options.search === "string" ? options.search.trim().toLowerCase() : "";
+    const cat = options.category || "all";
+    const exactType = options.exactType || null;
+    const hideNoise = Boolean(options.hideNoise);
+
+    return entries.filter(function (e) {
+      if (exactType) {
+        if (exactType === "error") {
+          if (!e.isError) return false;
+        } else if (e.kind !== exactType && e.type !== exactType) {
+          return false;
+        }
+      } else {
+        if (hideNoise && e.isNoise) return false;
+        if (cat === "conversation" && e.category !== "conversation") return false;
+        if (cat === "tool" && e.category !== "tool") return false;
+        if (cat === "reasoning" && !e.isReasoning) return false;
+        if (cat === "error" && !e.isError) return false;
+      }
+      if (search && e.searchText.indexOf(search) === -1) return false;
+      return true;
+    });
+  }
+
+  function getFilteredStandaloneEntries() {
+    return filterStandaloneEvents(state.standaloneIndex, {
+      search: state.standaloneSearch,
+      category: state.standaloneCategoryFilter,
+      exactType: state.standaloneExactTypeFilter,
+      hideNoise: state.standaloneHideNoise,
+    });
+  }
+
+  function stxIconSvg(kind, isError) {
+    const attrs = {
+      width: "13",
+      height: "13",
+      viewBox: "0 0 16 16",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.6",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+      class: "stx-ico",
+    };
+    if (isError && kind !== "command" && kind !== "tool_result") {
+      return svgEl("svg", attrs, [
+        svgEl("path", { d: "M8 2.2 14 13H2L8 2.2Z" }),
+        svgEl("path", { d: "M8 6.5v3.2" }),
+        svgEl("circle", { cx: "8", cy: "11.4", r: "0.4", fill: "currentColor" }),
+      ]);
+    }
+    if (kind === "user") {
+      return svgEl("svg", attrs, [
+        svgEl("circle", { cx: "8", cy: "5.5", r: "2.5" }),
+        svgEl("path", { d: "M3 13.5c0-2.4 2.2-4 5-4s5 1.6 5 4" }),
+      ]);
+    }
+    if (kind === "assistant" || kind === "generation") {
+      return svgEl("svg", attrs, [
+        svgEl("path", { d: "M8 2l1.6 4.1L14 8l-4.4 1.9L8 14l-1.6-4.1L2 8l4.4-1.9L8 2Z" }),
+      ]);
+    }
+    if (kind === "tool_call") {
+      return svgEl("svg", attrs, [
+        svgEl("path", { d: "M10.2 3.2a2.8 2.8 0 0 0-3.4 3.4L3 10.4 5.6 13l3.8-3.8a2.8 2.8 0 0 0 3.4-3.4l-1.8 1.8-2-2 1.2-2.4Z" }),
+      ]);
+    }
+    if (kind === "tool_result") {
+      return svgEl("svg", attrs, [
+        svgEl("path", { d: "M3 8.5l3 3 7-7" }),
+      ]);
+    }
+    if (kind === "command") {
+      return svgEl("svg", attrs, [
+        svgEl("path", { d: "M3 4.5l3.5 3.5L3 11.5" }),
+        svgEl("path", { d: "M8 11.5h5" }),
+      ]);
+    }
+    if (kind === "file_change") {
+      return svgEl("svg", attrs, [
+        svgEl("path", { d: "M4 2.5h5.5L12.5 5.5V13.5H4V2.5Z" }),
+        svgEl("path", { d: "M9.5 2.5V5.5H12.5" }),
+      ]);
+    }
+    if (kind === "reasoning") {
+      return svgEl("svg", attrs, [
+        svgEl("rect", { x: "3.5", y: "7", width: "9", height: "6.5", rx: "1" }),
+        svgEl("path", { d: "M5.5 7V5a2.5 2.5 0 0 1 5 0v2" }),
+      ]);
+    }
+    if (kind === "lifecycle") {
+      return svgEl("svg", attrs, [
+        svgEl("rect", { x: "3", y: "3", width: "10", height: "10", rx: "2" }),
+        svgEl("path", { d: "M6 8h4" }),
+      ]);
+    }
+    return svgEl("svg", attrs, [
+      svgEl("circle", { cx: "8", cy: "8", r: "3" }),
+    ]);
+  }
+
+  function copyTextWithFeedback(text, btn) {
+    const original = btn ? btn.textContent : "";
+    function mark(msg) {
+      if (!btn) return;
+      btn.textContent = msg;
+      setTimeout(function () { btn.textContent = original; }, 1200);
+    }
+    if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(String(text || "")).then(
+        function () { mark("已复制"); },
+        function () { mark("复制失败"); }
+      );
+      return;
+    }
+    mark("不支持剪贴板");
+  }
+
+  function renderDiffLinesSafe(text) {
+    const box = el("pre", { className: "stx-code stx-diff" });
+    const lines = String(text || "").split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      let lineCls = "stx-diff-line";
+      if (line.startsWith("+") && !line.startsWith("+++")) lineCls += " is-add";
+      else if (line.startsWith("-") && !line.startsWith("---")) lineCls += " is-del";
+      else if (line.startsWith("@@") || line.startsWith("diff ") || line.startsWith("---") || line.startsWith("+++")) {
+        lineCls += " is-hunk";
+      }
+      box.appendChild(el("span", { className: lineCls, text: line || " " }));
+    }
+    return box;
+  }
+
+  function renderStandaloneTraceSection(trace) {
+    if (!state.standaloneIndex.length && Array.isArray(trace.events) && trace.events.length) {
+      const rebuilt = buildStandaloneTraceModel(trace);
+      state.standaloneIndex = rebuilt.entries;
+      state.standaloneByKey = rebuilt.byKey;
+      state.standaloneTree = rebuilt.tree;
+      state.standaloneSummary = rebuilt.summary;
+      state.standaloneExpandedKeys = defaultExpandedStandaloneKeys(rebuilt.entries, rebuilt.tree);
+    }
+
+    const shell = el("section", {
+      id: "sec-standalone-trace",
+      className: "stx-shell",
+      attrs: { "aria-label": "单条 Trace Explorer" },
+    });
+
+    if (state.standaloneDrawerOpen) {
+      shell.appendChild(createStandaloneBackdrop());
+    }
+
+    shell.appendChild(renderStandaloneTopbar(trace));
+    if (state.standaloneMetaOpen) {
+      shell.appendChild(renderStandaloneMetaDrawer(trace));
+    }
+
+    const leftSwitcher = el("div", { className: "stx-left-switcher", attrs: { role: "tablist", "aria-label": "切换事件流与事件树" } }, [
+      el("button", {
+        type: "button",
+        className: "stx-switch-btn" + (state.standaloneLeftTab !== "tree" ? " is-active" : ""),
+        text: "事件流",
+        attrs: { role: "tab", "aria-selected": state.standaloneLeftTab !== "tree" ? "true" : "false" },
+        on: { click: function () { setStandaloneLeftTab("stream"); } },
+      }),
+      el("button", {
+        type: "button",
+        className: "stx-switch-btn" + (state.standaloneLeftTab === "tree" ? " is-active" : ""),
+        text: "事件树",
+        attrs: { role: "tab", "aria-selected": state.standaloneLeftTab === "tree" ? "true" : "false" },
+        on: { click: function () { setStandaloneLeftTab("tree"); } },
+      }),
+    ]);
+    shell.appendChild(leftSwitcher);
+
+    const workspaceCls =
+      "stx-workspace" +
+      (state.standaloneTreeCollapsed ? " is-tree-collapsed" : "") +
+      (state.standaloneLeftTab === "tree" ? " is-left-tree" : " is-left-stream");
+    const workspace = el("div", { id: "stx-workspace", className: workspaceCls }, [
+      renderStandaloneTreePane(),
+      renderStandaloneStreamPane(),
+      renderStandaloneDetailPane(trace),
+    ]);
+    shell.appendChild(workspace);
+    return shell;
+  }
+
+  function setStandaloneLeftTab(tab) {
+    state.standaloneLeftTab = tab === "tree" ? "tree" : "stream";
+    const ws = document.getElementById("stx-workspace");
+    if (ws) {
+      ws.classList.toggle("is-left-tree", state.standaloneLeftTab === "tree");
+      ws.classList.toggle("is-left-stream", state.standaloneLeftTab !== "tree");
+    }
+    const btns = document.querySelectorAll(".stx-left-switcher .stx-switch-btn");
+    for (let i = 0; i < btns.length; i++) {
+      const isTreeBtn = btns[i].textContent === "事件树";
+      const active = isTreeBtn ? state.standaloneLeftTab === "tree" : state.standaloneLeftTab !== "tree";
+      btns[i].classList.toggle("is-active", active);
+      btns[i].setAttribute("aria-selected", active ? "true" : "false");
+    }
+  }
+
+  function toggleStandaloneTreeCollapsed() {
+    state.standaloneTreeCollapsed = !state.standaloneTreeCollapsed;
+    const ws = document.getElementById("stx-workspace");
+    if (ws) ws.classList.toggle("is-tree-collapsed", state.standaloneTreeCollapsed);
+    const restoreBtn = document.getElementById("stx-tree-restore-btn");
+    if (restoreBtn) restoreBtn.hidden = !state.standaloneTreeCollapsed;
+  }
+
+  function createStandaloneBackdrop() {
+    return el("div", {
+      className: "stx-backdrop",
+      attrs: { "aria-hidden": "true" },
+      on: {
+        click: function () {
+          setStandaloneDrawerOpen(false);
+        },
+      },
+    });
+  }
+
+  function setStandaloneDrawerOpen(nextOpen) {
+    state.standaloneDrawerOpen = Boolean(nextOpen && state.standaloneTrace);
+    syncStandaloneShellClass();
+    const existing = document.querySelector(".stx-backdrop");
+    if (state.standaloneDrawerOpen) {
+      if (!existing) {
+        const shell = document.getElementById("sec-standalone-trace");
+        if (shell) shell.insertBefore(createStandaloneBackdrop(), shell.firstChild);
+      }
+    } else if (existing && existing.parentNode) {
+      existing.parentNode.removeChild(existing);
+    }
+  }
+
+  function renderStandaloneTopbar(trace) {
+    const sum = state.standaloneSummary || { eventCount: 0, kindCounts: {}, noiseCount: 0, errorCount: 0 };
+    const status = evaluateTraceStatus(trace);
+    const statusCls = status.effectivePassed
+      ? "stx-status-ok"
+      : (status.hasError || status.rawPassed === false || status.isContradicted)
+        ? "stx-status-bad"
+        : "stx-status-neutral";
+
+    const bar = el("header", { className: "stx-topbar" });
+
+    // Row 1: Identity & actions
+    const topRow = el("div", { className: "stx-topbar-row" });
+    const leftGroup = el("div", { className: "stx-topbar-group stx-topbar-identity" }, [
+      el("span", { className: "stx-kicker", text: "TRACE" }),
+      el("h1", {
+        className: "stx-trace-id",
+        text: trace.trace_id || state.selectedTracePath || "独立 Trace",
+        title: trace.trace_id || state.selectedTracePath || "",
+      }),
+      el("button", {
+        type: "button",
+        className: "stx-btn stx-btn-xs",
+        text: "复制 ID",
+        on: {
+          click: function (e) {
+            copyTextWithFeedback(trace.trace_id || state.selectedTracePath || "", e.currentTarget);
+          },
+        },
+      }),
+      el("span", {
+        className: "stx-status-pill " + statusCls,
+        text: status.symbol + " " + status.text,
+        title: status.isContradicted ? "冲突 " + status.contradictions.join("；") : formatRawFlagSummary(status),
+      }),
+      sum.errorCount > 0
+        ? el("span", {
+            className: "stx-status-pill stx-status-bad",
+            text: sum.errorCount + " 错误事件",
+          })
+        : null,
+      (sum.reasoningCount > 0 || sum.hiddenReasoningCount > 0 || sum.redactedSecretCount > 0)
+        ? el("span", {
+            className: "stx-status-pill stx-status-privacy",
+            text:
+              "已脱敏" +
+              (sum.redactedSecretCount > 0 ? " · 字段 " + sum.redactedSecretCount : "") +
+              (sum.reasoningCount > 0
+                ? " · 推理 " + sum.reasoningCount
+                : sum.hiddenReasoningCount > 0
+                  ? " · 推理字段 " + sum.hiddenReasoningCount
+                  : ""),
+            title: "私有推理与敏感凭据不会在前端展示或进入搜索索引",
+          })
+        : null,
     ]);
 
+    const rightGroup = el("div", { className: "stx-topbar-group stx-topbar-actions" }, [
+      el("button", {
+        type: "button",
+        className: "stx-btn" + (state.standaloneMetaOpen ? " is-active" : ""),
+        text: state.standaloneMetaOpen ? "收起元数据" : "元数据",
+        attrs: { "aria-expanded": state.standaloneMetaOpen ? "true" : "false" },
+        on: {
+          click: function () {
+            state.standaloneMetaOpen = !state.standaloneMetaOpen;
+            renderBody();
+          },
+        },
+      }),
+      el("button", {
+        type: "button",
+        className: "stx-btn",
+        text: "导出脱敏 JSON",
+        on: {
+          click: function () {
+            const cleaned = scrubStandaloneTraceForExport(trace);
+            downloadTextFile(
+              (trace.trace_id || "trace") + ".redacted.json",
+              JSON.stringify(cleaned, null, 2),
+              "application/json;charset=utf-8"
+            );
+          },
+        },
+      }),
+      el("button", {
+        type: "button",
+        className: "stx-btn",
+        text: "刷新",
+        on: {
+          click: function () {
+            if (state.selectedTracePath) loadStandaloneTrace(state.selectedTracePath, state.selectedRowKey);
+          },
+        },
+      }),
+    ]);
+
+    topRow.appendChild(leftGroup);
+    topRow.appendChild(rightGroup);
+    bar.appendChild(topRow);
+
+    // Row 2: Compact metric & event-type count strip
+    const metaRow = el("div", { className: "stx-topbar-metrics" });
+    const metrics = [
+      { label: "task", value: trace.task_id || "未记录" },
+      { label: "version", value: trace.agent_version || "未记录" },
+      sum.model ? { label: "model", value: sum.model } : null,
+      sum.harness ? { label: "harness", value: sum.harness } : null,
+      { label: "events", value: String(sum.eventCount) },
+      sum.durationMs !== null
+        ? { label: "latency", value: formatSpanDuration(sum.durationMs) }
+        : sum.spanMs !== null
+          ? { label: "span", value: formatSpanDuration(sum.spanMs) }
+          : null,
+      sum.usageTotals ? { label: "usage", value: formatUsage(sum.usageTotals) } : null,
+    ].filter(Boolean);
+
+    for (let i = 0; i < metrics.length; i++) {
+      metaRow.appendChild(
+        el("span", { className: "stx-metric" }, [
+          el("span", { className: "stx-metric-k", text: metrics[i].label }),
+          el("span", { className: "stx-metric-v mono", text: metrics[i].value }),
+        ])
+      );
+    }
+
+    // Event type count pills (clickable quick filter)
+    const countBar = el("div", { className: "stx-type-counts", attrs: { "aria-label": "按事件类型快速筛选" } });
+    for (let i = 0; i < STX_SUMMARY_ORDER.length; i++) {
+      const spec = STX_SUMMARY_ORDER[i];
+      const count = spec.key === "error" ? sum.errorCount : (sum.kindCounts[spec.key] || 0);
+      if (!count) continue;
+      const meta = STX_KIND_META[spec.key] || STX_KIND_META.other;
+      const active = state.standaloneExactTypeFilter === spec.key;
+      countBar.appendChild(
+        el("button", {
+          type: "button",
+          className: "stx-type-stat " + meta.cls + (active ? " is-active" : ""),
+          text: spec.label + " " + count,
+          dataset: { kind: spec.key },
+          attrs: { "aria-pressed": active ? "true" : "false" },
+          title: active ? "清除 " + spec.label + " 筛选" : "仅看 " + meta.zh + " (" + spec.label + ")",
+          on: {
+            click: function () {
+              state.standaloneExactTypeFilter = active ? null : spec.key;
+              if (!active) state.standaloneCategoryFilter = "all";
+              refreshStandaloneViews();
+            },
+          },
+        })
+      );
+    }
+    if (countBar.childNodes.length) {
+      metaRow.appendChild(countBar);
+    }
+    bar.appendChild(metaRow);
+
+    if (trace.error) {
+      bar.appendChild(
+        el("div", { className: "stx-error-strip", role: "alert" }, [
+          el("strong", { text: "Trace 错误" }),
+          el("span", { className: "mono", text: scrubText(String(trace.error)) }),
+        ])
+      );
+    }
+    return bar;
+  }
+
+  function renderStandaloneMetaDrawer(trace) {
+    const sum = state.standaloneSummary || {};
+    const metadata = trace.metadata && typeof trace.metadata === "object" ? trace.metadata : {};
+    const drawer = el("div", { className: "stx-meta-drawer", attrs: { "aria-label": "Trace 元数据与终态" } });
+
+    const grid = el("div", { className: "stx-meta-grid" });
+    const left = el("dl", { className: "stx-kv" }, [
+      el("dt", { text: "session_id" }),
+      el("dd", { className: "mono", text: trace.session_id || "—" }),
+      el("dt", { text: "trial_index" }),
+      el("dd", { className: "mono", text: String(trace.trial_index !== undefined ? trace.trial_index : 0) }),
+      el("dt", { text: "时间范围" }),
+      el("dd", {
+        className: "mono",
+        text: sum.minTs !== null ? formatUtc(new Date(sum.minTs).toISOString()) + " → " + formatCompactClock(new Date(sum.maxTs).toISOString()) : "未记录时间戳",
+      }),
+      el("dt", { text: "噪声事件" }),
+      el("dd", { className: "mono", text: String(sum.noiseCount || 0) }),
+      el("dt", { text: "脱敏统计" }),
+      el("dd", {
+        className: "mono",
+        text: "敏感/受限字段 " + (sum.redactedSecretCount || 0) + " · 推理字段 " + (sum.hiddenReasoningCount || 0),
+      }),
+    ]);
+    grid.appendChild(left);
+
+    if (sum.finalResponse) {
+      grid.appendChild(
+        el("div", { className: "stx-meta-resp" }, [
+          el("div", { className: "stx-section-label", text: "最终响应 (final_response)" }),
+          el("div", { className: "stx-prose-box", text: formatValueFull(sum.finalResponse) }),
+        ])
+      );
+    }
+    drawer.appendChild(grid);
+
+    drawer.appendChild(
+      el("details", { className: "stx-details" }, [
+        el("summary", { text: "展开 metadata & environment_config JSON（已脱敏）" }),
+        el("pre", {
+          className: "stx-code",
+          text: safeJsonString({ metadata: metadata, environment_config: trace.environment_config || {} }, 2),
+        }),
+      ])
+    );
+    return drawer;
+  }
+
+  function buildStandaloneTreeVisibility(tree, matchedKeySet, hasActiveFilter, hideNoise) {
+    const visibleNodeKeys = new Set();
+    if (!tree) return visibleNodeKeys;
+    if (!hasActiveFilter && !hideNoise) {
+      tree.nodesByKey.forEach(function (_node, key) {
+        visibleNodeKeys.add(key);
+      });
+      return visibleNodeKeys;
+    }
+    // Keep matching nodes AND their ancestors so tree hierarchy stays intact.
+    tree.nodesByKey.forEach(function (node) {
+      if (matchedKeySet.has(node.key)) {
+        let cur = node;
+        while (cur && !visibleNodeKeys.has(cur.key)) {
+          visibleNodeKeys.add(cur.key);
+          cur = cur.parentKey ? tree.nodesByKey.get(cur.parentKey) : null;
+        }
+      }
+    });
+    return visibleNodeKeys;
+  }
+
+  function renderStandaloneTreePane() {
+    const pane = el("aside", {
+      id: "stx-tree-pane",
+      className: "stx-pane stx-pane-tree",
+      attrs: { "aria-label": "事件与 Span 树" },
+    });
+
+    const filtered = getFilteredStandaloneEntries();
+    const matchedKeys = new Set(filtered.map(function (e) { return e.key; }));
+    const hasFilter = Boolean(
+      state.standaloneSearch.trim() ||
+      state.standaloneCategoryFilter !== "all" ||
+      state.standaloneExactTypeFilter
+    );
+    const total = state.standaloneIndex.length;
+
+    const header = el("div", { className: "stx-pane-head" }, [
+      el("div", { className: "stx-pane-title-row" }, [
+        el("span", { className: "stx-pane-title", text: "Span / 事件树" }),
+        el("span", { className: "stx-pane-count mono", text: hasFilter || state.standaloneHideNoise ? filtered.length + "/" + total : String(total) }),
+      ]),
+      el("div", { className: "stx-pane-actions" }, [
+        el("button", {
+          type: "button",
+          className: "stx-link-btn",
+          text: "展开",
+          title: "展开全部节点",
+          on: {
+            click: function () {
+              if (!state.standaloneTree) return;
+              state.standaloneTree.nodesByKey.forEach(function (n) {
+                if (n.children.length) state.standaloneExpandedKeys.add(n.key);
+              });
+              rerenderStandaloneTreeBody();
+            },
+          },
+        }),
+        el("button", {
+          type: "button",
+          className: "stx-link-btn",
+          text: "折叠",
+          title: "仅保留根节点展开",
+          on: {
+            click: function () {
+              state.standaloneExpandedKeys = new Set();
+              if (state.standaloneTree) {
+                state.standaloneTree.roots.forEach(function (r) {
+                  if (r.children.length) state.standaloneExpandedKeys.add(r.key);
+                });
+              }
+              rerenderStandaloneTreeBody();
+            },
+          },
+        }),
+        el("button", {
+          type: "button",
+          className: "stx-link-btn",
+          text: "定位",
+          title: "定位至当前选中事件",
+          on: {
+            click: function () {
+              if (state.selectedRowKey) {
+                expandStandaloneAncestors(state.selectedRowKey);
+                rerenderStandaloneTreeBody();
+                const nodeEl = document.getElementById("stx-tree-node-" + state.selectedRowKey);
+                if (nodeEl) nodeEl.scrollIntoView({ block: "center" });
+              }
+            },
+          },
+        }),
+        el("button", {
+          type: "button",
+          className: "stx-link-btn stx-tree-collapse-btn",
+          text: "隐藏",
+          title: "收起事件树为两栏视图",
+          on: { click: toggleStandaloneTreeCollapsed },
+        }),
+      ]),
+    ]);
+    pane.appendChild(header);
+
+    const body = el("div", { id: "stx-tree-body", className: "stx-pane-scroll stx-tree-list", attrs: { role: "tree" } });
+    populateStandaloneTreeBody(body, matchedKeys, hasFilter);
+    pane.appendChild(body);
+    return pane;
+  }
+
+  function populateStandaloneTreeBody(container, matchedKeys, hasFilter) {
+    clearNode(container);
+    const tree = state.standaloneTree;
+    if (!tree || !tree.roots.length) {
+      container.appendChild(el("p", { className: "stx-empty", text: "无事件节点。" }));
+      return;
+    }
+
+    const hideNoise = Boolean(state.standaloneHideNoise);
+    const visibleKeys = buildStandaloneTreeVisibility(tree, matchedKeys, hasFilter, hideNoise);
+    if (!visibleKeys.size) {
+      container.appendChild(el("p", { className: "stx-empty", text: "当前筛选无匹配节点。" }));
+      return;
+    }
+
+    const stack = [];
+    for (let i = tree.roots.length - 1; i >= 0; i--) {
+      stack.push(tree.roots[i]);
+    }
+    const forceExpandForFilter = hasFilter && matchedKeys.size <= 160;
+    const frag = document.createDocumentFragment();
+
+    while (stack.length) {
+      const node = stack.pop();
+      if (!visibleKeys.has(node.key)) continue;
+      const e = node.entry;
+      const hasVisibleChildren = node.children.some(function (c) { return visibleKeys.has(c.key); });
+      const isExpanded = forceExpandForFilter || state.standaloneExpandedKeys.has(node.key);
+      const isSelected = e.key === state.selectedRowKey;
+      const isMatch = !hasFilter || matchedKeys.has(e.key);
+      const visualDepth = Math.min(node.depth, 7);
+
+      const row = el("div", {
+        id: "stx-tree-node-" + e.key,
+        className:
+          "stx-tree-row" +
+          (isSelected ? " is-selected" : "") +
+          (!isMatch ? " is-context" : "") +
+          (e.isError ? " is-error" : ""),
+        dataset: { rowKey: e.key },
+        attrs: {
+          role: "treeitem",
+          "aria-level": String(node.depth + 1),
+          "aria-selected": isSelected ? "true" : "false",
+          "aria-expanded": hasVisibleChildren ? (isExpanded ? "true" : "false") : false,
+        },
+      });
+      row.style.setProperty("--stx-depth", String(visualDepth));
+
+      if (hasVisibleChildren) {
+        row.appendChild(
+          el("button", {
+            type: "button",
+            className: "stx-tree-toggle",
+            text: isExpanded ? "▾" : "▸",
+            title: isExpanded ? "折叠子节点" : "展开子节点",
+            attrs: { "aria-label": isExpanded ? "折叠" : "展开" },
+            on: {
+              click: function (ev) {
+                ev.stopPropagation();
+                if (state.standaloneExpandedKeys.has(node.key)) {
+                  state.standaloneExpandedKeys.delete(node.key);
+                } else {
+                  state.standaloneExpandedKeys.add(node.key);
+                }
+                rerenderStandaloneTreeBody();
+              },
+            },
+          })
+        );
+      } else {
+        row.appendChild(el("span", { className: "stx-tree-spacer", attrs: { "aria-hidden": "true" } }));
+      }
+
+      const selectBtn = el("button", {
+        type: "button",
+        className: "stx-tree-btn",
+        title: "#" + e.step + " " + e.type + (e.subtype ? " · " + e.subtype : "") + "\n" + e.preview,
+        on: {
+          click: function () {
+            selectStandaloneEventByKey(e.key, { source: "tree" });
+          },
+        },
+      }, [
+        el("span", { className: "stx-tree-dot " + e.cls, attrs: { "aria-hidden": "true" } }),
+        el("span", {
+          className: "stx-tree-label",
+          text: e.kind === "tool_call" && e.subtype
+            ? e.title
+            : e.kind === "file_change"
+              ? "file.change"
+              : e.kind === "command"
+                ? "command"
+                : e.title,
+        }),
+        node.depth >= 7 ? el("span", { className: "stx-tree-depth mono", text: "d" + node.depth }) : null,
+        node.hasErrorInSubtree && !e.isError ? el("span", { className: "stx-tree-errdot", title: "子事件包含错误" }) : null,
+        el("span", {
+          className: "stx-tree-meta mono",
+          text: hasVisibleChildren
+            ? String(node.descendantCount)
+            : e.relMs !== null
+              ? formatRelOffset(e.relMs)
+              : "#" + e.step,
+        }),
+      ]);
+
+      row.appendChild(selectBtn);
+      frag.appendChild(row);
+
+      if (hasVisibleChildren && isExpanded) {
+        for (let i = node.children.length - 1; i >= 0; i--) {
+          stack.push(node.children[i]);
+        }
+      }
+    }
+    container.appendChild(frag);
+  }
+
+  function rerenderStandaloneTreeBody() {
+    const body = document.getElementById("stx-tree-body");
+    if (!body) return;
+    const scrollTop = body.scrollTop;
+    const filtered = getFilteredStandaloneEntries();
+    const matchedKeys = new Set(filtered.map(function (e) { return e.key; }));
+    const hasFilter = Boolean(
+      state.standaloneSearch.trim() ||
+      state.standaloneCategoryFilter !== "all" ||
+      state.standaloneExactTypeFilter
+    );
+    populateStandaloneTreeBody(body, matchedKeys, hasFilter);
+    body.scrollTop = scrollTop;
+    const countEl = document.querySelector("#stx-tree-pane .stx-pane-count");
+    if (countEl) {
+      const total = state.standaloneIndex.length;
+      countEl.textContent = hasFilter || state.standaloneHideNoise ? filtered.length + "/" + total : String(total);
+    }
+  }
+
+  function renderStandaloneStreamPane() {
+    const pane = el("section", {
+      id: "stx-stream-pane",
+      className: "stx-pane stx-pane-stream",
+      attrs: { "aria-label": "按时间顺序的事件流" },
+    });
+
+    const sum = state.standaloneSummary || { noiseCount: 0 };
+    const header = el("div", { className: "stx-pane-head stx-stream-head" });
+
+    const searchRow = el("div", { className: "stx-search-row" });
+    const restoreTreeBtn = el("button", {
+      type: "button",
+      id: "stx-tree-restore-btn",
+      className: "stx-btn stx-btn-xs stx-tree-collapse-btn",
+      text: "显示树",
+      title: "展开左侧事件树",
+      attrs: { hidden: !state.standaloneTreeCollapsed },
+      on: { click: toggleStandaloneTreeCollapsed },
+    });
+    const searchInput = el("input", {
+      id: "stx-search-input",
+      type: "search",
+      className: "stx-search-input",
+      attrs: {
+        placeholder: "搜索类型、工具名、命令、文本或 event_id（/）",
+        value: state.standaloneSearch,
+        "aria-label": "筛选事件流",
+      },
+      on: {
+        input: function (e) {
+          state.standaloneSearch = e.target.value || "";
+          refreshStandaloneViews();
+        },
+      },
+    });
+    const streamCount = el("span", { id: "stx-stream-count", className: "stx-pane-count mono" });
+    searchRow.appendChild(restoreTreeBtn);
+    searchRow.appendChild(searchInput);
+    searchRow.appendChild(streamCount);
+    header.appendChild(searchRow);
+
+    const filterRow = el("div", { id: "stx-filter-row", className: "stx-filter-row" });
+    populateStandaloneFilterRow(filterRow, sum.noiseCount || 0);
+    header.appendChild(filterRow);
+    pane.appendChild(header);
+
+    const list = el("div", {
+      id: "stx-stream-list",
+      className: "stx-pane-scroll stx-stream-list",
+      attrs: { role: "list" },
+    });
+    populateStandaloneStreamList(list, streamCount);
+    pane.appendChild(list);
+    return pane;
+  }
+
+  function populateStandaloneFilterRow(container, noiseCount) {
+    clearNode(container);
+    const cats = [
+      { id: "all", label: "全部" },
+      { id: "conversation", label: "对话" },
+      { id: "tool", label: "工具/命令/文件" },
+      { id: "reasoning", label: "推理" },
+      { id: "error", label: "错误" },
+    ];
+    for (let i = 0; i < cats.length; i++) {
+      const c = cats[i];
+      const active = !state.standaloneExactTypeFilter && state.standaloneCategoryFilter === c.id;
+      container.appendChild(
+        el("button", {
+          type: "button",
+          className: "stx-chip" + (active ? " is-active" : ""),
+          text: c.label,
+          attrs: { "aria-pressed": active ? "true" : "false" },
+          on: {
+            click: function () {
+              state.standaloneExactTypeFilter = null;
+              state.standaloneCategoryFilter = c.id;
+              refreshStandaloneViews();
+            },
+          },
+        })
+      );
+    }
+
+    if (noiseCount > 0) {
+      const active = state.standaloneHideNoise;
+      container.appendChild(
+        el("button", {
+          type: "button",
+          className: "stx-chip stx-chip-toggle" + (active ? " is-active" : ""),
+          text: active ? "已隐藏元信息 (" + noiseCount + ")" : "隐藏元信息 (" + noiseCount + ")",
+          attrs: { "aria-pressed": active ? "true" : "false" },
+          title: "隐藏 token_count、item_completed、world_state 等低信号运行元信息事件",
+          on: {
+            click: function () {
+              state.standaloneHideNoise = !state.standaloneHideNoise;
+              refreshStandaloneViews();
+            },
+          },
+        })
+      );
+    }
+
+    if (state.standaloneExactTypeFilter) {
+      const exactLabel = state.standaloneExactTypeFilter;
+      container.appendChild(
+        el("button", {
+          type: "button",
+          className: "stx-chip stx-chip-exact",
+          text: "类型: " + exactLabel + " ×",
+          title: "清除精确类型筛选",
+          on: {
+            click: function () {
+              state.standaloneExactTypeFilter = null;
+              refreshStandaloneViews();
+            },
+          },
+        })
+      );
+    }
+
+    const hasAnyFilter = Boolean(
+      state.standaloneSearch.trim() ||
+      state.standaloneCategoryFilter !== "all" ||
+      state.standaloneExactTypeFilter ||
+      state.standaloneHideNoise
+    );
+    if (hasAnyFilter) {
+      container.appendChild(
+        el("button", {
+          type: "button",
+          className: "stx-link-btn stx-reset-btn",
+          text: "重置",
+          on: {
+            click: function () {
+              state.standaloneSearch = "";
+              state.standaloneCategoryFilter = "all";
+              state.standaloneExactTypeFilter = null;
+              state.standaloneHideNoise = false;
+              const inp = document.getElementById("stx-search-input");
+              if (inp) inp.value = "";
+              refreshStandaloneViews();
+            },
+          },
+        })
+      );
+    }
+  }
+
+  function populateStandaloneStreamList(container, countElOverride) {
+    clearNode(container);
+    const filtered = getFilteredStandaloneEntries();
+    const total = state.standaloneIndex.length;
+    const countEl = countElOverride || document.getElementById("stx-stream-count");
+    if (countEl) {
+      countEl.textContent = filtered.length === total ? total + " 条" : filtered.length + " / " + total;
+    }
+
+    if (!filtered.length) {
+      container.appendChild(
+        el("div", { className: "stx-empty-block" }, [
+          el("p", { className: "stx-empty", text: "没有符合筛选条件的事件。" }),
+          el("button", {
+            type: "button",
+            className: "stx-btn",
+            text: "清除筛选",
+            on: {
+              click: function () {
+                state.standaloneSearch = "";
+                state.standaloneCategoryFilter = "all";
+                state.standaloneExactTypeFilter = null;
+                state.standaloneHideNoise = false;
+                const inp = document.getElementById("stx-search-input");
+                if (inp) inp.value = "";
+                refreshStandaloneViews();
+              },
+            },
+          }),
+        ])
+      );
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < filtered.length; i++) {
+      const e = filtered[i];
+      const isSelected = e.key === state.selectedRowKey;
+      const outcome = e.ev && e.ev.outcome ? String(e.ev.outcome) : "";
+      const badOutcome = outcome && outcome !== "ok" && outcome !== "pass";
+      const parentEntry = e.parentKey ? state.standaloneByKey.get(e.parentKey) : null;
+
+      const row = el("button", {
+        type: "button",
+        id: "trace-row-" + e.key,
+        className:
+          "stx-event-row " +
+          e.cls +
+          (isSelected ? " is-selected" : "") +
+          (e.isError ? " is-error" : "") +
+          (e.isNoise ? " is-noise" : ""),
+        dataset: { rowKey: e.key },
+        attrs: {
+          role: "listitem",
+          "aria-pressed": isSelected ? "true" : "false",
+        },
+        on: {
+          click: function () {
+            selectStandaloneEventByKey(e.key, { source: "stream" });
+          },
+        },
+      });
+
+      const gutter = el("div", { className: "stx-ev-gutter mono" }, [
+        el("span", { className: "stx-ev-seq", text: "#" + e.step }),
+        el("span", {
+          className: "stx-ev-time",
+          text: e.relMs !== null ? formatRelOffset(e.relMs) : "—",
+          title: e.ev && e.ev.timestamp ? formatUtc(e.ev.timestamp) : "无时间戳",
+        }),
+      ]);
+
+      const headLeft = el("div", { className: "stx-ev-head-left" }, [
+        el("span", { className: "stx-type-badge " + e.cls }, [
+          stxIconSvg(e.kind, e.isError),
+          el("span", { text: e.label }),
+        ]),
+        el("span", { className: "stx-ev-title", text: e.title }),
+        e.subtype ? el("span", { className: "stx-ev-subtype mono", text: e.subtype }) : null,
+      ]);
+
+      const headRight = el("div", { className: "stx-ev-head-right mono" }, [
+        parentEntry ? el("span", { className: "stx-ev-parent", text: "↳#" + parentEntry.step, title: "parent: " + parentEntry.key }) : null,
+        e.usageTokens !== null ? el("span", { className: "stx-ev-usage", text: e.usageTokens + " tok" }) : null,
+        badOutcome ? el("span", { className: "stx-outcome-bad", text: outcome }) : null,
+        (e.isReasoning || e.hiddenReasoningCount > 0 || e.redactedSecretCount > 0)
+          ? el("span", { className: "stx-redacted-tag", text: "已脱敏", title: "包含隐藏的推理字段或已脱敏敏感信息" })
+          : null,
+      ]);
+
+      const main = el("div", { className: "stx-ev-main" }, [
+        el("div", { className: "stx-ev-head" }, [headLeft, headRight]),
+        el("div", { className: "stx-ev-preview", text: e.preview || "无摘要" }),
+        e.timelinePct !== null
+          ? el("div", { className: "stx-ev-rail", attrs: { "aria-hidden": "true" } }, [
+              el("span", { className: "stx-ev-rail-dot" }),
+            ])
+          : null,
+      ]);
+      if (e.timelinePct !== null) {
+        const dot = main.querySelector(".stx-ev-rail-dot");
+        if (dot) dot.style.left = e.timelinePct.toFixed(2) + "%";
+      }
+
+      row.appendChild(gutter);
+      row.appendChild(main);
+      frag.appendChild(row);
+    }
+    container.appendChild(frag);
+  }
+
+  function refreshStandaloneViews() {
+    const sum = state.standaloneSummary || { noiseCount: 0 };
+    const filterRow = document.getElementById("stx-filter-row");
+    if (filterRow) populateStandaloneFilterRow(filterRow, sum.noiseCount || 0);
+    const list = document.getElementById("stx-stream-list");
+    if (list) populateStandaloneStreamList(list);
+    rerenderStandaloneTreeBody();
+    const countBtns = document.querySelectorAll(".stx-type-stat");
+    for (let i = 0; i < countBtns.length; i++) {
+      const btn = countBtns[i];
+      const isAct = Boolean(btn.dataset.kind && state.standaloneExactTypeFilter === btn.dataset.kind);
+      btn.classList.toggle("is-active", isAct);
+      btn.setAttribute("aria-pressed", isAct ? "true" : "false");
+    }
+  }
+
+  function renderStandaloneDetailPane(trace) {
+    const panel = el("div", {
+      id: "stx-event-inspector",
+      className: "stx-pane stx-pane-detail",
+      attrs: { tabindex: "-1", "aria-label": "独立 Trace 事件详情" },
+    });
+
+    const entry = state.selectedRowKey ? state.standaloneByKey.get(state.selectedRowKey) : null;
+    if (!entry) {
+      panel.appendChild(el("div", { className: "stx-pane-head" }, [
+        el("span", { className: "stx-pane-title", text: "事件详情" }),
+      ]));
+      panel.appendChild(el("div", { className: "stx-pane-scroll" }, [
+        el("p", { className: "stx-empty", text: "从左侧树或中间事件流选择一条事件查看详情。" }),
+      ]));
+      return panel;
+    }
+
+    const ev = entry.ev || {};
+    const node = state.standaloneTree ? state.standaloneTree.nodesByKey.get(entry.key) : null;
+    const parentEntry = entry.parentKey ? state.standaloneByKey.get(entry.parentKey) : null;
+    const childNodes = node ? node.children : [];
+
+    // Sticky detail header
+    const head = el("div", { className: "stx-pane-head stx-detail-head" }, [
+      el("div", { className: "stx-detail-head-top" }, [
+        el("div", { className: "stx-detail-title-row" }, [
+          el("span", { className: "stx-type-badge " + entry.cls }, [
+            stxIconSvg(entry.kind, entry.isError),
+            el("span", { text: entry.label }),
+          ]),
+          el("h2", { className: "stx-detail-title", text: "#" + entry.step + " · " + entry.title }),
+        ]),
+        el("div", { className: "stx-pane-actions" }, [
+          el("button", {
+            type: "button",
+            className: "stx-btn stx-btn-xs",
+            text: "上一条",
+            on: { click: function () { selectStandaloneEvent(-1); } },
+          }),
+          el("button", {
+            type: "button",
+            className: "stx-btn stx-btn-xs",
+            text: "下一条",
+            on: { click: function () { selectStandaloneEvent(1); } },
+          }),
+        ]),
+      ]),
+    ]);
+
+    const idRow = el("div", { className: "stx-detail-idrow mono" }, [
+      el("span", { className: "stx-detail-id", text: ev.event_id || entry.key, title: ev.event_id || entry.key }),
+      el("button", {
+        type: "button",
+        className: "stx-link-btn",
+        text: "复制 ID",
+        on: {
+          click: function (e) {
+            copyTextWithFeedback(ev.event_id || entry.key, e.currentTarget);
+          },
+        },
+      }),
+      ev.timestamp
+        ? el("span", { className: "stx-detail-ts", text: formatCompactClock(ev.timestamp), title: formatUtc(ev.timestamp) })
+        : null,
+      entry.relMs !== null
+        ? el("span", { className: "stx-detail-ts", text: "(" + formatRelOffset(entry.relMs) + ")" })
+        : null,
+    ]);
+    head.appendChild(idRow);
+
+    const tabs = el("div", { className: "stx-tabs", attrs: { role: "tablist" } });
+    const tabDefs = [
+      { id: "preview", label: "概览" },
+      { id: "payload", label: "Payload JSON" },
+      { id: "meta", label: "属性与原始" },
+    ];
+    for (let i = 0; i < tabDefs.length; i++) {
+      const td = tabDefs[i];
+      const active = state.standaloneDetailTab === td.id;
+      tabs.appendChild(
+        el("button", {
+          type: "button",
+          className: "stx-tab" + (active ? " is-active" : ""),
+          text: td.label,
+          attrs: { role: "tab", "aria-selected": active ? "true" : "false" },
+          on: {
+            click: function () {
+              state.standaloneDetailTab = td.id;
+              const oldDetail = document.getElementById("stx-event-inspector");
+              if (oldDetail && oldDetail.parentNode) {
+                oldDetail.parentNode.replaceChild(renderStandaloneDetailPane(trace), oldDetail);
+              }
+            },
+          },
+        })
+      );
+    }
+    head.appendChild(tabs);
+    panel.appendChild(head);
+
+    const scroll = el("div", { className: "stx-pane-scroll stx-detail-body" });
+    const cleanPayload = entry.cleanPayload && typeof entry.cleanPayload === "object" ? entry.cleanPayload : {};
+
+    if (entry.isReasoning || entry.hiddenReasoningCount > 0 || entry.redactedSecretCount > 0) {
+      const notices = [];
+      if (entry.isReasoning) notices.push("私有推理事件，原始内容已剥离且不会展示。");
+      else if (entry.hiddenReasoningCount > 0) notices.push("已隐藏 " + entry.hiddenReasoningCount + " 处内部推理字段。");
+      if (entry.redactedSecretCount > 0) notices.push("已脱敏 " + entry.redactedSecretCount + " 处敏感/受限字段。");
+      scroll.appendChild(
+        el("div", { className: "stx-notice " + (entry.isReasoning ? "is-privacy" : "is-warn") }, [
+          el("span", { text: notices.join(" ") }),
+        ])
+      );
+    }
+
+    if (state.standaloneDetailTab === "payload") {
+      scroll.appendChild(
+        el("div", { className: "stx-section-head" }, [
+          el("span", { className: "stx-section-label", text: "脱敏后 Payload JSON" }),
+          el("button", {
+            type: "button",
+            className: "stx-link-btn",
+            text: "复制 JSON",
+            on: {
+              click: function (e) {
+                copyTextWithFeedback(JSON.stringify(cleanPayload, null, 2), e.currentTarget);
+              },
+            },
+          }),
+        ])
+      );
+      scroll.appendChild(el("pre", { className: "stx-code stx-code-tall", text: JSON.stringify(cleanPayload, null, 2) }));
+      panel.appendChild(scroll);
+      return panel;
+    }
+
+    if (state.standaloneDetailTab === "meta") {
+      scroll.appendChild(renderStandaloneEventMetaLedger(ev, entry, parentEntry, childNodes, trace));
+      const fullClean = scrubForDisplay(ev);
+      if (fullClean && typeof fullClean === "object") {
+        fullClean.payload = cleanPayload;
+      }
+      scroll.appendChild(
+        el("div", { className: "stx-section-head" }, [
+          el("span", { className: "stx-section-label", text: "完整事件对象 JSON（已脱敏）" }),
+          el("button", {
+            type: "button",
+            className: "stx-link-btn",
+            text: "复制 JSON",
+            on: {
+              click: function (e) {
+                copyTextWithFeedback(JSON.stringify(fullClean, null, 2), e.currentTarget);
+              },
+            },
+          }),
+        ])
+      );
+      scroll.appendChild(el("pre", { className: "stx-code stx-code-tall", text: JSON.stringify(fullClean, null, 2) }));
+      panel.appendChild(scroll);
+      return panel;
+    }
+
+    // Default tab: structured semantic preview
+    const factStrip = el("div", { className: "stx-fact-strip mono" }, [
+      el("span", { className: "stx-fact" }, [
+        el("span", { className: "stx-fact-k", text: "type" }),
+        el("span", { text: (ev.source || "agent") + ":" + entry.type }),
+      ]),
+      el("span", { className: "stx-fact" }, [
+        el("span", { className: "stx-fact-k", text: "outcome" }),
+        el("span", {
+          className: entry.isError ? "stx-ink-bad" : "stx-ink-ok",
+          text: ev.outcome || "ok",
+        }),
+      ]),
+      entry.usageTokens !== null
+        ? el("span", { className: "stx-fact" }, [
+            el("span", { className: "stx-fact-k", text: "usage" }),
+            el("span", { text: formatUsage(ev.usage) }),
+          ])
+        : null,
+      parentEntry
+        ? el("button", {
+            type: "button",
+            className: "stx-fact-link",
+            text: "← 父节点 #" + parentEntry.step + " " + parentEntry.title,
+            on: {
+              click: function () {
+                selectStandaloneEventByKey(parentEntry.key, { source: "detail" });
+              },
+            },
+          })
+        : el("span", { className: "stx-fact" }, [el("span", { className: "stx-fact-k", text: "parent" }), el("span", { text: "root" })]),
+    ]);
+    scroll.appendChild(factStrip);
+
+    // Rich event-type-specific body
+    scroll.appendChild(renderStandaloneRichContent(entry, cleanPayload, childNodes));
+
+    // Direct child links (super useful for turn.start -> children, tool.call -> tool.result, command started -> completed)
+    if (childNodes.length) {
+      const shownKids = childNodes.slice(0, 12);
+      const kidBox = el("div", { className: "stx-children-box" }, [
+        el("div", { className: "stx-section-label", text: "直接子事件 (" + childNodes.length + ")" }),
+      ]);
+      const kidList = el("div", { className: "stx-children-list" });
+      for (let i = 0; i < shownKids.length; i++) {
+        const ce = shownKids[i].entry;
+        kidList.appendChild(
+          el("button", {
+            type: "button",
+            className: "stx-child-pill " + ce.cls,
+            text: "#" + ce.step + " " + ce.title,
+            title: ce.preview,
+            on: {
+              click: function () {
+                selectStandaloneEventByKey(ce.key, { source: "detail" });
+              },
+            },
+          })
+        );
+      }
+      if (childNodes.length > shownKids.length) {
+        kidList.appendChild(
+          el("span", { className: "stx-more-note mono", text: "其余 " + (childNodes.length - shownKids.length) + " 项见左侧树" })
+        );
+      }
+      kidBox.appendChild(kidList);
+      scroll.appendChild(kidBox);
+    }
+
+    panel.appendChild(scroll);
+    return panel;
+  }
+
+  function renderStandaloneRichContent(entry, p, childNodes) {
+    const wrap = el("div", { className: "stx-rich-blocks" });
+
+    if (entry.isReasoning) {
+      const card = el("div", { className: "stx-block stx-block-privacy" }, [
+        el("div", { className: "stx-block-head" }, [
+          el("span", { className: "stx-section-label", text: "私有推理占位（已脱敏）" }),
+          p.phase ? el("span", { className: "stx-inline-chip mono", text: String(p.phase) }) : null,
+        ]),
+        el("p", {
+          className: "stx-privacy-text",
+          text: "为避免泄露模型内部思维链，此事件中的私有推理内容已被剥离或隐藏。事件时序、父子关系、phase 与 usage 仍保持可追溯。",
+        }),
+        el("dl", { className: "stx-kv stx-kv-compact" }, [
+          p.codex_type ? el("dt", { text: "codex_type" }) : null,
+          p.codex_type ? el("dd", { className: "mono", text: String(p.codex_type) }) : null,
+          p.item_type ? el("dt", { text: "item_type" }) : null,
+          p.item_type ? el("dd", { className: "mono", text: String(p.item_type) }) : null,
+          p.reason ? el("dt", { text: "reason" }) : null,
+          p.reason ? el("dd", { className: "mono", text: String(p.reason) }) : null,
+        ]),
+      ]);
+      wrap.appendChild(card);
+      return wrap;
+    }
+
+    if (entry.kind === "user") {
+      const txt = p.text !== undefined ? p.text : (p.message !== undefined ? p.message : (p.content !== undefined ? p.content : p.input));
+      wrap.appendChild(
+        el("div", { className: "stx-block stx-block-user" }, [
+          el("div", { className: "stx-section-label", text: "用户输入" }),
+          el("div", { className: "stx-prose-box", text: formatValueFull(txt) }),
+        ])
+      );
+      return wrap;
+    }
+
+    if (entry.kind === "assistant" || entry.kind === "generation") {
+      if (p.model) {
+        wrap.appendChild(el("div", { className: "stx-inline-row" }, [
+          el("span", { className: "stx-inline-chip mono", text: "model: " + String(p.model) }),
+          p.phase ? el("span", { className: "stx-inline-chip mono", text: String(p.phase) }) : null,
+        ]));
+      }
+      if (p.input !== undefined && p.input !== null && p.input !== "") {
+        wrap.appendChild(
+          el("div", { className: "stx-block" }, [
+            el("div", { className: "stx-section-label", text: "输入 (input)" }),
+            typeof p.input === "string"
+              ? el("div", { className: "stx-prose-box", text: p.input })
+              : el("pre", { className: "stx-code", text: JSON.stringify(p.input, null, 2) }),
+          ])
+        );
+      }
+      const out = p.text !== undefined ? p.text : (p.output !== undefined ? p.output : (p.response !== undefined ? p.response : (p.content !== undefined ? p.content : p.message)));
+      wrap.appendChild(
+        el("div", { className: "stx-block stx-block-assistant" }, [
+          el("div", { className: "stx-section-label", text: entry.kind === "generation" ? "模型输出" : "助手回复" }),
+          typeof out === "string"
+            ? el("div", { className: "stx-prose-box", text: out || "（空）" })
+            : el("pre", { className: "stx-code", text: formatValueFull(out) }),
+        ])
+      );
+      return wrap;
+    }
+
+    if (entry.kind === "command") {
+      const cmd = p.command || (p.args && p.args.command) || "";
+      const exitOk = p.exit_code === 0;
+      const exitBadge = p.exit_code !== undefined && p.exit_code !== null
+        ? el("span", { className: "stx-inline-chip mono " + (exitOk ? "stx-chip-ok" : "stx-chip-bad"), text: "exit_code=" + p.exit_code })
+        : null;
+      wrap.appendChild(
+        el("div", { className: "stx-block" }, [
+          el("div", { className: "stx-block-head" }, [
+            el("span", { className: "stx-section-label", text: "执行命令" }),
+            el("div", { className: "stx-inline-row" }, [
+              p.phase ? el("span", { className: "stx-inline-chip mono", text: String(p.phase) }) : null,
+              p.status ? el("span", { className: "stx-inline-chip mono", text: String(p.status) }) : null,
+              exitBadge,
+            ]),
+          ]),
+          el("pre", { className: "stx-code stx-code-cmd", text: "$ " + String(cmd || "（未记录命令）") }),
+        ])
+      );
+      if (p.output !== undefined && p.output !== null && p.output !== "") {
+        wrap.appendChild(
+          el("div", { className: "stx-block" }, [
+            el("div", { className: "stx-section-label", text: "输出 (output)" }),
+            el("pre", { className: "stx-code", text: formatValueFull(p.output) }),
+          ])
+        );
+      }
+      if (p.stderr !== undefined && p.stderr !== null && p.stderr !== "") {
+        wrap.appendChild(
+          el("div", { className: "stx-block stx-block-error" }, [
+            el("div", { className: "stx-section-label", text: "stderr" }),
+            el("pre", { className: "stx-code", text: formatValueFull(p.stderr) }),
+          ])
+        );
+      }
+      return wrap;
+    }
+
+    if (entry.kind === "tool_call") {
+      const toolName = p.tool || p.name || "tool";
+      const resultChild = childNodes.find(function (c) { return c.entry.kind === "tool_result"; });
+      const argsVal = p.arguments !== undefined ? p.arguments : (p.args !== undefined ? p.args : p.input);
+      wrap.appendChild(
+        el("div", { className: "stx-inline-row" }, [
+          p.server ? el("span", { className: "stx-inline-chip mono", text: "server: " + String(p.server) }) : null,
+          el("span", { className: "stx-inline-chip mono", text: "tool: " + String(toolName) }),
+          p.call_id ? el("span", { className: "stx-inline-chip mono", text: "call_id: " + String(p.call_id) }) : null,
+          resultChild
+            ? el("button", {
+                type: "button",
+                className: "stx-link-btn",
+                text: "跳转结果 #" + resultChild.entry.step + " →",
+                on: { click: function () { selectStandaloneEventByKey(resultChild.entry.key, { source: "detail" }); } },
+              })
+            : null,
+        ])
+      );
+      wrap.appendChild(
+        el("div", { className: "stx-block" }, [
+          el("div", { className: "stx-block-head" }, [
+            el("span", { className: "stx-section-label", text: "调用参数 (arguments)" }),
+            el("button", {
+              type: "button",
+              className: "stx-link-btn",
+              text: "复制",
+              on: { click: function (e) { copyTextWithFeedback(formatValueFull(argsVal), e.currentTarget); } },
+            }),
+          ]),
+          el("pre", { className: "stx-code", text: formatValueFull(argsVal) }),
+        ])
+      );
+      return wrap;
+    }
+
+    if (entry.kind === "tool_result") {
+      wrap.appendChild(
+        el("div", { className: "stx-inline-row" }, [
+          p.server ? el("span", { className: "stx-inline-chip mono", text: "server: " + String(p.server) }) : null,
+          p.tool ? el("span", { className: "stx-inline-chip mono", text: "tool: " + String(p.tool) }) : null,
+          p.call_id ? el("span", { className: "stx-inline-chip mono", text: "call_id: " + String(p.call_id) }) : null,
+          p.status ? el("span", { className: "stx-inline-chip mono", text: String(p.status) }) : null,
+        ])
+      );
+      if (p.error !== undefined && p.error !== null && p.error !== "") {
+        wrap.appendChild(
+          el("div", { className: "stx-block stx-block-error" }, [
+            el("div", { className: "stx-section-label", text: "工具错误 (error)" }),
+            el("pre", { className: "stx-code", text: formatValueFull(p.error) }),
+          ])
+        );
+      }
+      const resVal = p.result !== undefined ? p.result : p.output;
+      wrap.appendChild(
+        el("div", { className: "stx-block" }, [
+          el("div", { className: "stx-block-head" }, [
+            el("span", { className: "stx-section-label", text: "返回结果 (result)" }),
+            el("button", {
+              type: "button",
+              className: "stx-link-btn",
+              text: "复制",
+              on: { click: function (e) { copyTextWithFeedback(formatValueFull(resVal), e.currentTarget); } },
+            }),
+          ]),
+          el("pre", { className: "stx-code", text: formatValueFull(resVal) }),
+        ])
+      );
+      return wrap;
+    }
+
+    if (entry.kind === "file_change") {
+      const changes = Array.isArray(p.changes) ? p.changes : [];
+      const paths = stxExtractFilePaths(p);
+      const listBox = el("div", { className: "stx-block" }, [
+        el("div", { className: "stx-section-label", text: "变更文件 (" + (changes.length || paths.length) + ")" }),
+      ]);
+      if (changes.length) {
+        const ul = el("ul", { className: "stx-file-list" });
+        for (let i = 0; i < changes.length; i++) {
+          const c = changes[i];
+          if (c && typeof c === "object") {
+            ul.appendChild(
+              el("li", { className: "stx-file-item mono" }, [
+                c.kind ? el("span", { className: "stx-file-kind stx-fk-" + String(c.kind).toLowerCase(), text: String(c.kind) }) : null,
+                el("span", { text: String(c.path || c.file || JSON.stringify(c)) }),
+              ])
+            );
+          } else {
+            ul.appendChild(el("li", { className: "stx-file-item mono", text: String(c) }));
+          }
+        }
+        listBox.appendChild(ul);
+      } else if (paths.length) {
+        const ul = el("ul", { className: "stx-file-list" });
+        paths.forEach(function (fp) {
+          ul.appendChild(el("li", { className: "stx-file-item mono", text: fp }));
+        });
+        listBox.appendChild(ul);
+      } else {
+        listBox.appendChild(el("p", { className: "stx-empty", text: "未记录具体文件路径。" }));
+      }
+      wrap.appendChild(listBox);
+
+      const diffText = p.diff || p.patch;
+      if (diffText) {
+        wrap.appendChild(
+          el("div", { className: "stx-block" }, [
+            el("div", { className: "stx-section-label", text: "Diff / Patch" }),
+            renderDiffLinesSafe(String(diffText)),
+          ])
+        );
+      }
+      return wrap;
+    }
+
+    if (entry.kind === "error") {
+      wrap.appendChild(
+        el("div", { className: "stx-block stx-block-error" }, [
+          el("div", { className: "stx-block-head" }, [
+            el("span", { className: "stx-section-label", text: "错误详情" }),
+            (p.error_code || p.code || p.http_status)
+              ? el("span", { className: "stx-inline-chip mono stx-chip-bad", text: String(p.error_code || p.code || p.http_status) })
+              : null,
+          ]),
+          el("pre", { className: "stx-code", text: formatValueFull(p.error !== undefined ? p.error : p) }),
+        ])
+      );
+      return wrap;
+    }
+
+    // Generic / lifecycle / runtime events: show extracted input/output/error keys, then compact payload preview.
+    let extractedAny = false;
+    INPUT_KEYS.forEach(function (k) {
+      if (p[k] !== undefined && p[k] !== null && p[k] !== "") {
+        extractedAny = true;
+        wrap.appendChild(el("div", { className: "stx-block" }, [
+          el("div", { className: "stx-section-label", text: "输入 / " + k }),
+          el("pre", { className: "stx-code", text: formatValueFull(p[k]) }),
+        ]));
+      }
+    });
+    OUTPUT_KEYS.forEach(function (k) {
+      if (p[k] !== undefined && p[k] !== null && p[k] !== "") {
+        extractedAny = true;
+        wrap.appendChild(el("div", { className: "stx-block" }, [
+          el("div", { className: "stx-section-label", text: "输出 / " + k }),
+          el("pre", { className: "stx-code", text: formatValueFull(p[k]) }),
+        ]));
+      }
+    });
+    ERROR_KEYS.forEach(function (k) {
+      if (p[k] !== undefined && p[k] !== null && p[k] !== "") {
+        extractedAny = true;
+        wrap.appendChild(el("div", { className: "stx-block stx-block-error" }, [
+          el("div", { className: "stx-section-label", text: "错误 / " + k }),
+          el("pre", { className: "stx-code", text: formatValueFull(p[k]) }),
+        ]));
+      }
+    });
+
+    if (!extractedAny || Object.keys(p).length > 0) {
+      wrap.appendChild(
+        el("div", { className: "stx-block" }, [
+          el("div", { className: "stx-block-head" }, [
+            el("span", { className: "stx-section-label", text: "事件数据 (payload)" }),
+            el("button", {
+              type: "button",
+              className: "stx-link-btn",
+              text: "复制 JSON",
+              on: { click: function (e) { copyTextWithFeedback(JSON.stringify(p, null, 2), e.currentTarget); } },
+            }),
+          ]),
+          el("pre", { className: "stx-code", text: JSON.stringify(p, null, 2) }),
+        ])
+      );
+    }
+    return wrap;
+  }
+
+  function renderStandaloneEventMetaLedger(ev, entry, parentEntry, childNodes, trace) {
+    return el("dl", { className: "stx-kv" }, [
+      el("dt", { text: "event_id" }),
+      el("dd", { className: "mono", text: ev.event_id || entry.key }),
+      el("dt", { text: "parent_event_id" }),
+      el("dd", {}, [
+        parentEntry
+          ? el("button", {
+              type: "button",
+              className: "stx-link-btn mono",
+              text: parentEntry.key + " (#" + parentEntry.step + ")",
+              on: { click: function () { selectStandaloneEventByKey(parentEntry.key, { source: "detail" }); } },
+            })
+          : el("span", { className: "mono", text: ev.parent_event_id || "null（根节点）" }),
+      ]),
+      el("dt", { text: "seq / source / type" }),
+      el("dd", { className: "mono", text: String(entry.step) + " · " + (ev.source || "agent") + " · " + entry.type }),
+      el("dt", { text: "outcome" }),
+      el("dd", { className: "mono " + (entry.isError ? "stx-ink-bad" : "stx-ink-ok"), text: ev.outcome || "ok" }),
+      el("dt", { text: "timestamp" }),
+      el("dd", { className: "mono", text: ev.timestamp ? formatUtc(ev.timestamp) : "未记录" }),
+      el("dt", { text: "usage" }),
+      el("dd", { className: "mono", text: formatUsage(ev.usage) }),
+      el("dt", { text: "直接子事件" }),
+      el("dd", { className: "mono", text: String(childNodes.length) }),
+      el("dt", { text: "trace_id" }),
+      el("dd", { className: "mono", text: (trace && trace.trace_id) || "—" }),
+      el("dt", { text: "session_id" }),
+      el("dd", { className: "mono", text: (trace && trace.session_id) || "—" }),
+    ]);
+  }
+
+  function selectStandaloneEventByKey(key, opts) {
+    const options = opts || {};
+    const entry = findStandaloneEntry(key);
+    if (!entry) return;
+    const prevKey = state.selectedRowKey;
+    state.selectedRowKey = entry.key;
+    syncHash();
+
+    // Update stream row selection in place.
+    if (prevKey && prevKey !== entry.key) {
+      const oldStreamRow = document.getElementById("trace-row-" + prevKey);
+      if (oldStreamRow) {
+        oldStreamRow.classList.remove("is-selected");
+        oldStreamRow.setAttribute("aria-pressed", "false");
+      }
+      const oldTreeRow = document.getElementById("stx-tree-node-" + prevKey);
+      if (oldTreeRow) {
+        oldTreeRow.classList.remove("is-selected");
+        oldTreeRow.setAttribute("aria-selected", "false");
+      }
+    }
+
+    const hadMissingAncestor = !document.getElementById("stx-tree-node-" + entry.key);
+    expandStandaloneAncestors(entry.key);
+    if (hadMissingAncestor) {
+      rerenderStandaloneTreeBody();
+    } else {
+      const newTreeRow = document.getElementById("stx-tree-node-" + entry.key);
+      if (newTreeRow) {
+        newTreeRow.classList.add("is-selected");
+        newTreeRow.setAttribute("aria-selected", "true");
+      }
+    }
+
+    const newStreamRow = document.getElementById("trace-row-" + entry.key);
+    if (newStreamRow) {
+      newStreamRow.classList.add("is-selected");
+      newStreamRow.setAttribute("aria-pressed", "true");
+    }
+
+    const oldDetail = document.getElementById("stx-event-inspector");
+    if (oldDetail && oldDetail.parentNode && state.standaloneTrace) {
+      oldDetail.parentNode.replaceChild(renderStandaloneDetailPane(state.standaloneTrace), oldDetail);
+    } else {
+      renderAll();
+    }
+
+    if (options.source !== "tree") {
+      const tRow = document.getElementById("stx-tree-node-" + entry.key);
+      if (tRow) tRow.scrollIntoView({ block: "nearest" });
+    }
+    if (options.source !== "stream") {
+      const sRow = document.getElementById("trace-row-" + entry.key);
+      if (sRow) sRow.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function selectStandaloneEvent(delta) {
+    const visible = getFilteredStandaloneEntries();
+    const pool = visible.length ? visible : state.standaloneIndex;
+    if (!pool.length) return;
+    const current = pool.findIndex(function (item) {
+      return item.key === state.selectedRowKey;
+    });
+    const next = current < 0 ? 0 : Math.max(0, Math.min(pool.length - 1, current + delta));
+    if (pool[next]) {
+      selectStandaloneEventByKey(pool[next].key, { source: "nav" });
+    }
+  }
+
+  function renderCompareKpiStrip(b, comp, task, trial) {
+    const metrics = b.metrics || {};
+    const gate = metrics.gate || null;
+    const mc = task ? task.metricsComparison : null;
+    const fd = trial && trial.diff ? trial.diff.first_divergence : null;
+    const attr = trial && trial.attribution ? trial.attribution : null;
+
+    const gateVal =
+      gate && typeof gate.passed === "boolean"
+        ? gate.passed
+          ? comp.complete
+            ? "通过"
+            : "通过（不完整）"
+          : "未通过"
+        : "未判定";
+    const gateCls =
+      gate && typeof gate.passed === "boolean"
+        ? gate.passed && comp.complete
+          ? "ink-ok"
+          : gate.passed
+            ? "ink-warn"
+            : "ink-bad"
+        : "ink-muted";
+
+    const runVal =
+      comp.expectedCount !== null ? comp.runCount + " / " + comp.expectedCount : String(comp.runCount);
+    const runSub = comp.complete
+      ? (comp.pairedTrialCount > 0 ? "已配对 " + comp.pairedTrialCount + " 组" : "运行矩阵完整")
+      : "缺失 " + comp.missingRuns.length + " 项" + (comp.singleSidedTrialCount > 0 ? " · 单侧 " + comp.singleSidedTrialCount + " 组" : "");
+
+    let passKVal = "—";
+    let passKSub = "无任务对比指标";
+    if (mc) {
+      const bStr = mc.baseline ? (mc.baseline.pass_pow_k ? "✓" : "✗") + " " + mc.baseline.pass_count + "/" + mc.baseline.k : "缺失";
+      const cStr = mc.candidate ? (mc.candidate.pass_pow_k ? "✓" : "✗") + " " + mc.candidate.pass_count + "/" + mc.candidate.k : "缺失";
+      passKVal = bStr + " → " + cStr;
+      passKSub = "当前任务 " + (task ? task.task_id : "");
+    }
+
+    let divVal = "无分歧";
+    let divCls = "ink-ok";
+    let divSub = "当前试验序列一致";
+    if (!trial || !trial.baseline || !trial.candidate) {
+      divVal = "未配对";
+      divCls = "ink-warn";
+      divSub = "缺少基线或候选轨迹";
+    } else if (fd) {
+      divVal = DIFF_KIND_LABEL[fd.kind] || fd.kind;
+      divCls = "ink-div";
+      divSub = fd.kind === "final_state"
+        ? "仅终态差异"
+        : "B[" + (fd.baseline_index !== null && fd.baseline_index !== undefined ? fd.baseline_index : "—") + "] / C[" + (fd.candidate_index !== null && fd.candidate_index !== undefined ? fd.candidate_index : "—") + "]";
+    }
+
+    const attrVal = attr ? (CATEGORY_LABEL[attr.category] || attr.category || "unknown") : "无归因";
+    const attrSub = attr
+      ? "规则分 " + (typeof attr.confidence === "number" ? attr.confidence.toFixed(2) : "—") + " · " + (attr.causal_status || "unverified")
+      : "需要配对轨迹";
+
+    const bEvents = trial && trial.baseline && Array.isArray(trial.baseline.events) ? trial.baseline.events.length : null;
+    const cEvents = trial && trial.candidate && Array.isArray(trial.candidate.events) ? trial.candidate.events.length : null;
+    const cDur = trial && trial.candidate && trial.candidate.metadata ? trial.candidate.metadata.duration_ms : null;
+    const bDur = trial && trial.baseline && trial.baseline.metadata ? trial.baseline.metadata.duration_ms : null;
+    const evVal = (bEvents !== null ? bEvents : "—") + " → " + (cEvents !== null ? cEvents : "—") + " 事件";
+    const evSubParts = [];
+    if (typeof bDur === "number" || typeof cDur === "number") {
+      evSubParts.push(formatDuration(bDur) + " → " + formatDuration(cDur));
+    }
+    const cUsage = trial && trial.candidate ? sumTraceUsage(trial.candidate) : null;
+    if (cUsage && typeof cUsage.total_tokens === "number") {
+      evSubParts.push("候选 " + cUsage.total_tokens + " tok");
+    }
+
+    return el("div", { className: "cmp-kpi-grid" }, [
+      el("div", { className: "cmp-kpi-card" }, [
+        el("span", { className: "cmp-kpi-label", text: "回归门禁" }),
+        el("span", { className: "cmp-kpi-value " + gateCls, text: gateVal }),
+        el("span", { className: "cmp-kpi-sub", text: comp.complete ? "矩阵完整" : "矩阵不完整" }),
+      ]),
+      el("div", { className: "cmp-kpi-card" }, [
+        el("span", { className: "cmp-kpi-label", text: "运行计数" }),
+        el("span", { className: "cmp-kpi-value", text: runVal }),
+        el("span", { className: "cmp-kpi-sub", text: runSub }),
+      ]),
+      el("div", { className: "cmp-kpi-card" }, [
+        el("span", { className: "cmp-kpi-label", text: "pass^k（基线 → 候选）" }),
+        el("span", { className: "cmp-kpi-value", text: passKVal }),
+        el("span", { className: "cmp-kpi-sub", text: passKSub }),
+      ]),
+      el("div", { className: "cmp-kpi-card" }, [
+        el("span", { className: "cmp-kpi-label", text: "首个分歧" }),
+        el("span", { className: "cmp-kpi-value " + divCls, text: divVal }),
+        el("span", { className: "cmp-kpi-sub", text: divSub }),
+      ]),
+      el("div", { className: "cmp-kpi-card" }, [
+        el("span", { className: "cmp-kpi-label", text: "观察性归因" }),
+        el("span", { className: "cmp-kpi-value", text: attrVal }),
+        el("span", { className: "cmp-kpi-sub", text: attrSub }),
+      ]),
+      el("div", { className: "cmp-kpi-card" }, [
+        el("span", { className: "cmp-kpi-label", text: "轨迹规模 / 耗时" }),
+        el("span", { className: "cmp-kpi-value", text: evVal }),
+        el("span", { className: "cmp-kpi-sub", text: evSubParts.join(" · ") || "无耗时/usage 记录" }),
+      ]),
+    ]);
+  }
+
+  function renderVerdictCard(b) {
+    void b;
+    if (!state.tasksIndex.length) {
+      return el("div", { className: "cmp-verdict-card" }, [
+        el("p", { className: "muted-note", text: "当前实验无任务或运行记录。" }),
+      ]);
+    }
+    const task = getActiveTask();
+    const trial = getActiveTrial();
+    const cmpMeta = task ? classifyTaskComparison(task.metricsComparison, task) : null;
+    const statusPillCls = cmpMeta
+      ? cmpMeta.cls === "ink-ok"
+        ? "stx-status-ok"
+        : cmpMeta.cls === "ink-bad"
+          ? "stx-status-bad"
+          : cmpMeta.cls === "ink-warn"
+            ? "stx-status-warn"
+            : "stx-status-neutral"
+      : "stx-status-neutral";
+
+    const taskSelect = el("select", {
+      className: "plain-select",
+      id: "task-select",
+      attrs: { "aria-label": "选择任务" },
+      on: {
+        change: function (e) {
+          selectTaskTrial(e.target.value, null, false);
+        },
+      },
+    });
+    for (let i = 0; i < state.tasksIndex.length; i++) {
+      const t = state.tasksIndex[i];
+      taskSelect.appendChild(
+        el("option", {
+          text: t.task_id + (t.title ? " — " + t.title : ""),
+          attrs: { value: t.task_id, selected: task && task.task_id === t.task_id },
+        })
+      );
+    }
+
+    const trialGroup = el("div", { className: "control-group" }, [
+      el("span", { className: "control-label", text: "试验" }),
+    ]);
+    if (task) {
+      for (let i = 0; i < task.trials.length; i++) {
+        const tr = task.trials[i];
+        const isCurrent = trial && trial.trial_index === tr.trial_index;
+        const bSt = evaluateTraceStatus(tr.baseline);
+        const cSt = evaluateTraceStatus(tr.candidate);
+        trialGroup.appendChild(
+          el("button", {
+            type: "button",
+            className: "text-btn" + (isCurrent ? " is-active" : ""),
+            text: "t" + tr.trial_index + " [" + bSt.symbol + "→" + cSt.symbol + "]",
+            title: "基线 " + bSt.text + " → 候选 " + cSt.text,
+            attrs: { "aria-pressed": isCurrent ? "true" : "false" },
+            on: {
+              click: function () {
+                selectTaskTrial(task.task_id, tr.trial_index, false);
+              },
+            },
+          })
+        );
+      }
+    }
+
+    const statsNodes = [];
+    if (trial) {
+      const bSt = evaluateTraceStatus(trial.baseline);
+      const cSt = evaluateTraceStatus(trial.candidate);
+      statsNodes.push(el("span", {}, ["基线 ", el("span", { className: bSt.cls, text: bSt.symbol + " " + bSt.text })]));
+      statsNodes.push(el("span", {}, ["候选 ", el("span", { className: cSt.cls, text: cSt.symbol + " " + cSt.text })]));
+      const totalFailed = bSt.failedAssertionCount + cSt.failedAssertionCount;
+      statsNodes.push(el("span", { className: totalFailed > 0 ? "ink-bad" : "ink-muted", text: "失败断言 " + totalFailed }));
+    }
+
+    const fdRow = state.alignedRows.find(function (r) { return r.isFirstDiv; });
+    const actions = el("div", { className: "cmp-verdict-actions" }, [
+      fdRow
+        ? el("button", {
+            type: "button",
+            className: "stx-btn stx-btn-xs",
+            text: "跳至首个分歧",
+            on: { click: function () { selectEventRow(fdRow.key, true); } },
+          })
+        : null,
+      el("button", {
+        type: "button",
+        className: "stx-btn stx-btn-xs",
+        text: "查看配对轨迹",
+        on: { click: function () { switchCompareEvidenceTab("traces", "layer-evidence"); } },
+      }),
+      el("button", {
+        type: "button",
+        className: "stx-btn stx-btn-xs",
+        text: "查看断言与终态",
+        on: { click: function () { switchCompareEvidenceTab("assertions", "layer-evidence"); } },
+      }),
+    ]);
+
+    return el("div", { className: "cmp-verdict-card" }, [
+      el("div", { className: "cmp-verdict-head" }, [
+        el("h3", { className: "cmp-verdict-title" }, [
+          el("span", { text: (task && (task.title || task.task_id)) || "任务对比" }),
+          task ? el("code", { text: task.task_id }) : null,
+          cmpMeta ? el("span", { className: "stx-status-pill " + statusPillCls, text: cmpMeta.label }) : null,
+        ]),
+        actions,
+      ]),
+      el("div", { className: "control-strip" }, [
+        el("div", { className: "control-group" }, [
+          el("label", { className: "control-label", text: "任务", attrs: { for: "task-select" } }),
+          taskSelect,
+        ]),
+        trialGroup,
+      ]),
+      task && task.description ? el("p", { className: "muted-note", text: task.description }) : null,
+      el("div", { className: "cmp-verdict-stats" }, statsNodes),
+    ]);
+  }
+
+  function renderConclusionLayer(b) {
+    const comp = computeCompleteness(b);
+    const task = getActiveTask();
+    const trial = getActiveTrial();
+    const layer = el("section", { id: "layer-conclusion", className: "cmp-layer", attrs: { "aria-label": "结论层" } }, [
+      el("div", { className: "cmp-layer-head" }, [
+        el("div", { className: "cmp-layer-title-group" }, [
+          el("span", { className: "cmp-layer-num", text: "01" }),
+          el("h2", { className: "section-heading", text: "结论" }),
+        ]),
+        el("span", { className: "muted-note mono", text: "默认展开 · 汇总指标与当前试验判定" }),
+      ]),
+    ]);
+
+    // Surface critical integrity/error alerts first.
     if (!comp.complete || comp.missingRuns.length > 0 || comp.singleSidedTrialCount > 0) {
       const box = el("div", { className: "note-strip is-warn" }, [
         el("strong", { text: "运行矩阵不完整" }),
@@ -1970,11 +5227,11 @@
         }
         box.appendChild(list);
       }
-      sec.appendChild(box);
+      layer.appendChild(box);
     }
 
     if (comp.hasInfraErrors) {
-      sec.appendChild(
+      layer.appendChild(
         el("div", { className: "note-strip is-infra" }, [
           el("strong", { text: "存在运行时错误" }),
           " ",
@@ -1987,7 +5244,7 @@
     }
 
     if (comp.contradictedCount > 0) {
-      sec.appendChild(
+      layer.appendChild(
         el("div", { className: "note-strip is-bad" }, [
           el("strong", { text: "存在状态冲突" }),
           " ",
@@ -2000,6 +5257,102 @@
         ])
       );
     }
+
+    layer.appendChild(renderCompareKpiStrip(b, comp, task, trial));
+    layer.appendChild(renderVerdictCard(b));
+    layer.appendChild(renderMetricsSection(b));
+    layer.appendChild(renderOverviewSection(b));
+    return layer;
+  }
+
+  function renderEvidenceLayer(b) {
+    const trial = getActiveTrial();
+    const diffCount = state.alignedRows.filter(function (r) { return r.kind !== "equal"; }).length;
+    const finalDiffCount = trial && trial.diff && trial.diff.final_state_diffs ? Object.keys(trial.diff.final_state_diffs).length : 0;
+    const attrCat = trial && trial.attribution && trial.attribution.category ? trial.attribution.category : "";
+    const manifestItems = b.manifest && Array.isArray(b.manifest.items) ? b.manifest.items.length : 0;
+
+    const tabs = [
+      { id: "traces", label: "配对轨迹", count: state.alignedRows.length ? state.alignedRows.length + (diffCount ? " / " + diffCount + " 差异" : "") : "0" },
+      { id: "assertions", label: "断言与终态", count: finalDiffCount ? finalDiffCount + " 差异" : "已核对" },
+      { id: "attribution", label: "归因证据", count: attrCat || "无" },
+      { id: "manifest", label: "变更清单", count: String(manifestItems) },
+    ];
+
+    const tabBar = el("div", { className: "cmp-evidence-tabs", attrs: { role: "tablist", "aria-label": "证据分类切换" } });
+    for (let i = 0; i < tabs.length; i++) {
+      const td = tabs[i];
+      const active = state.compareEvidenceTab === td.id;
+      tabBar.appendChild(
+        el("button", {
+          type: "button",
+          className: "cmp-ev-tab" + (active ? " is-active" : ""),
+          attrs: { role: "tab", "aria-selected": active ? "true" : "false" },
+          on: {
+            click: function () {
+              switchCompareEvidenceTab(td.id);
+            },
+          },
+        }, [
+          el("span", { text: td.label }),
+          el("span", { className: "cmp-ev-tab-count", text: td.count }),
+        ])
+      );
+    }
+
+    let panel;
+    if (state.compareEvidenceTab === "assertions") panel = renderAssertionsSection(b);
+    else if (state.compareEvidenceTab === "attribution") panel = renderAttributionSection(b);
+    else if (state.compareEvidenceTab === "manifest") panel = renderManifestSection(b);
+    else panel = renderPairedTraceSection(b);
+
+    return el("section", { id: "layer-evidence", className: "cmp-layer", attrs: { "aria-label": "证据层" } }, [
+      el("div", { className: "cmp-layer-head" }, [
+        el("div", { className: "cmp-layer-title-group" }, [
+          el("span", { className: "cmp-layer-num", text: "02" }),
+          el("h2", { className: "section-heading", text: "证据" }),
+        ]),
+        el("span", { className: "muted-note mono", text: "配对轨迹 · 断言与终态 · 归因证据 · 变更清单" }),
+      ]),
+      tabBar,
+      panel,
+    ]);
+  }
+
+  function renderRawLayer(b) {
+    const details = el("details", {
+      id: "layer-raw",
+      className: "cmp-layer cmp-raw-layer",
+      attrs: { open: Boolean(state.rawLayerOpen) },
+    });
+    const ctaSpan = el("span", { className: "cmp-raw-cta", text: state.rawLayerOpen ? "收起原始数据" : "加载原始数据" });
+    const summary = el("summary", { className: "cmp-raw-summary" }, [
+      el("div", { className: "cmp-layer-title-group" }, [
+        el("span", { className: "cmp-layer-num", text: "03" }),
+        el("h2", { className: "section-heading", text: "原始数据" }),
+        el("span", { className: "muted-note mono", text: "默认折叠 · 按需加载 JSONL 与 Bundle JSON" }),
+      ]),
+      ctaSpan,
+    ]);
+    details.addEventListener("toggle", function () {
+      state.rawLayerOpen = details.open;
+      ctaSpan.textContent = details.open ? "收起原始数据" : "加载原始数据";
+    });
+    details.appendChild(summary);
+    details.appendChild(el("div", { className: "cmp-raw-body" }, [renderRawSection(b)]));
+    return details;
+  }
+
+  function renderOverviewSection(b) {
+    const prov = b.provenance || {};
+    const cfg = b.config || {};
+    const comp = computeCompleteness(b);
+    const lf = b.langfuse || {};
+    const warnings = Array.isArray(b.warnings) ? b.warnings : [];
+
+    const sec = el("div", { id: "sec-overview", className: "cmp-sub-section" }, [
+      el("h3", { className: "sub-heading", text: "运行来源与配置" }),
+    ]);
 
     const lfText =
       typeof lf.uploaded_count === "number" ||
@@ -2121,8 +5474,8 @@
       });
     }
 
-    const sec = el("section", { id: "sec-metrics", className: "nb-section" }, [
-      el("h2", { className: "section-heading", text: "任务通过率与回归门禁" }),
+    const sec = el("div", { id: "sec-metrics", className: "cmp-sub-section" }, [
+      el("h3", { className: "sub-heading", text: "任务通过率与回归门禁" }),
     ]);
 
     if (!gate) {
@@ -2434,8 +5787,8 @@
       svgEl("text", {
         x: 6,
         y: baseY + 4,
-        fill: "#58554e",
-        "font-family": "IBM Plex Mono, Consolas, monospace",
+        fill: "#64635e",
+        "font-family": "Cascadia Mono, Consolas, monospace",
         "font-size": 10,
       }, ["B"])
     );
@@ -2443,8 +5796,8 @@
       svgEl("text", {
         x: 6,
         y: candY + 4,
-        fill: "#58554e",
-        "font-family": "IBM Plex Mono, Consolas, monospace",
+        fill: "#64635e",
+        "font-family": "Cascadia Mono, Consolas, monospace",
         "font-size": 10,
       }, ["C"])
     );
@@ -2456,7 +5809,7 @@
         y1: baseY,
         x2: startX + actualW,
         y2: baseY,
-        stroke: "#bdb6a8",
+        stroke: "#c8c3b8",
         "stroke-width": 1,
       })
     );
@@ -2466,7 +5819,7 @@
         y1: candY,
         x2: startX + actualW,
         y2: candY,
-        stroke: "#bdb6a8",
+        stroke: "#c8c3b8",
         "stroke-width": 1,
       })
     );
@@ -2493,8 +5846,9 @@
             y: 14,
             width: Math.max(10, stepW * 0.84),
             height: 78,
-            fill: "#fbf0cf",
-            stroke: "#9c6500",
+            rx: 4,
+            fill: "#fef3c7",
+            stroke: "#d97706",
             "stroke-width": 1.2,
           })
         );
@@ -2503,8 +5857,8 @@
             x: cx,
             y: 10,
             "text-anchor": "middle",
-            fill: "#7f4900",
-            "font-family": "IBM Plex Mono, Consolas, monospace",
+            fill: "#92400e",
+            "font-family": "Cascadia Mono, Consolas, monospace",
             "font-size": 9,
           }, ["首个分歧"])
         );
@@ -2517,7 +5871,7 @@
             y1: baseY,
             x2: cx,
             y2: candY,
-            stroke: r.kind === "changed" ? "#9c6500" : "#1a1917",
+            stroke: r.kind === "changed" ? "#d97706" : "#18181b",
             "stroke-width": r.kind === "changed" ? 1.5 : 0.9,
             "stroke-dasharray": r.kind === "changed" ? "2,2" : "",
           })
@@ -2533,9 +5887,9 @@
           cx: cx,
           cy: baseY,
           r: isSelected ? 5 : 3.6,
-          fill: r.kind === "removed" ? "#9e241b" : r.kind === "changed" ? "#9c6500" : "#1a1917",
-          stroke: isSelected ? "#0044cc" : "#fffef8",
-          "stroke-width": isSelected ? 1.8 : 0.8,
+          fill: r.kind === "removed" ? "#b91c1c" : r.kind === "changed" ? "#d97706" : "#18181b",
+          stroke: isSelected ? "#1d4ed8" : "#ffffff",
+          "stroke-width": isSelected ? 1.8 : 0.9,
           style: "cursor:pointer",
         }, [svgEl("title", {}, ["#" + r.step + " B[" + r.bi + "] " + r.baseEv.source + ":" + r.baseEv.type])]);
         bNode.addEventListener("click", clickHandler);
@@ -2547,9 +5901,9 @@
           cx: cx,
           cy: candY,
           r: isSelected ? 5 : 3.6,
-          fill: r.kind === "added" ? "#1f5c35" : r.kind === "changed" ? "#9c6500" : "#1a1917",
-          stroke: isSelected ? "#0044cc" : "#fffef8",
-          "stroke-width": isSelected ? 1.8 : 0.8,
+          fill: r.kind === "added" ? "#15803d" : r.kind === "changed" ? "#d97706" : "#18181b",
+          stroke: isSelected ? "#1d4ed8" : "#ffffff",
+          "stroke-width": isSelected ? 1.8 : 0.9,
           style: "cursor:pointer",
         }, [svgEl("title", {}, ["#" + r.step + " C[" + r.ci + "] " + r.candEv.source + ":" + r.candEv.type])]);
         cNode.addEventListener("click", clickHandler);
@@ -2562,8 +5916,8 @@
             x: cx,
             y: 99,
             "text-anchor": "middle",
-            fill: "#0044cc",
-            "font-family": "IBM Plex Mono, Consolas, monospace",
+            fill: "#1d4ed8",
+            "font-family": "Cascadia Mono, Consolas, monospace",
             "font-size": 9,
           }, ["证"])
         );
@@ -2658,9 +6012,8 @@
   }
 
   function renderPairedTraceSection(b) {
-    const sec = el("section", { id: "sec-traces", className: "nb-section" }, [
-      el("h2", { className: "section-heading", text: "配对事件轨迹与首个分歧" }),
-    ]);
+    void b;
+    const sec = el("div", { id: "sec-traces", className: "cmp-ev-panel" });
 
     if (!state.tasksIndex.length) {
       sec.appendChild(el("p", { className: "muted-note", text: "当前实验无任务或运行记录。" }));
@@ -2670,54 +6023,8 @@
     const task = getActiveTask();
     const trial = getActiveTrial();
 
-    // Task & Trial selector bar
-    const taskSelect = el("select", {
-      className: "plain-select",
-      id: "task-select",
-      attrs: { "aria-label": "选择任务" },
-      on: {
-        change: function (e) {
-          selectTaskTrial(e.target.value, null, false);
-        },
-      },
-    });
-    for (let i = 0; i < state.tasksIndex.length; i++) {
-      const t = state.tasksIndex[i];
-      const opt = el("option", {
-        text: t.task_id + (t.title ? " — " + t.title : ""),
-        attrs: { value: t.task_id, selected: task && task.task_id === t.task_id },
-      });
-      taskSelect.appendChild(opt);
-    }
-
-    const trialLinks = el("div", { className: "control-group" }, [
-      el("span", { className: "control-label", text: "试验" }),
-    ]);
-    if (task) {
-      for (let i = 0; i < task.trials.length; i++) {
-        const tr = task.trials[i];
-        const isCurrent = trial && trial.trial_index === tr.trial_index;
-        const bSt = evaluateTraceStatus(tr.baseline);
-        const cSt = evaluateTraceStatus(tr.candidate);
-        trialLinks.appendChild(
-          el("button", {
-            type: "button",
-            className: "text-btn" + (isCurrent ? " is-active" : ""),
-            text: "trial " + tr.trial_index + " [" + bSt.symbol + "→" + cSt.symbol + "]",
-            title: "基线 " + bSt.text + " → 候选 " + cSt.text,
-            attrs: { "aria-pressed": isCurrent ? "true" : "false" },
-            on: {
-              click: function () {
-                selectTaskTrial(task.task_id, tr.trial_index, false);
-              },
-            },
-          })
-        );
-      }
-    }
-
     const filterGroup = el("div", { className: "control-group" }, [
-      el("span", { className: "control-label", text: "视图" }),
+      el("span", { className: "control-label", text: "过滤" }),
       el("button", {
         type: "button",
         className: "text-btn" + (state.filterMode === "all" ? " is-active" : ""),
@@ -2742,16 +6049,23 @@
       }),
     ]);
 
-    sec.appendChild(
-      el("div", { className: "control-strip" }, [
-        el("div", { className: "control-group" }, [
-          el("label", { className: "control-label", text: "任务", attrs: { for: "task-select" } }),
-          taskSelect,
-        ]),
-        trialLinks,
-        filterGroup,
-      ])
-    );
+    const trialNavGroup = el("div", { className: "control-group" }, [
+      el("span", { className: "control-label mono", text: trial ? task.task_id + " · trial " + trial.trial_index : "" }),
+      el("button", {
+        type: "button",
+        className: "stx-btn stx-btn-xs",
+        text: "上一试验",
+        on: { click: function () { moveTrialSelection(-1); } },
+      }),
+      el("button", {
+        type: "button",
+        className: "stx-btn stx-btn-xs",
+        text: "下一试验",
+        on: { click: function () { moveTrialSelection(1); } },
+      }),
+    ]);
+
+    sec.appendChild(el("div", { className: "control-strip" }, [trialNavGroup, filterGroup]));
 
     if (!trial) {
       sec.appendChild(el("p", { className: "muted-note", text: "该任务下暂无试验轨迹。" }));
@@ -2850,7 +6164,16 @@
               },
             })
           : fd.kind === "final_state"
-            ? el("a", { text: "查看终态差异", attrs: { href: "#sec-assertions" } })
+            ? el("button", {
+                type: "button",
+                className: "text-btn",
+                text: "查看终态差异",
+                on: {
+                  click: function () {
+                    switchCompareEvidenceTab("assertions", "layer-evidence");
+                  },
+                },
+              })
             : null,
       ]);
       const fdMeta = [];
@@ -3143,7 +6466,12 @@
                   text: ev.parent_event_id + " (跳至 #" + parentRow.step + ")",
                   on: {
                     click: function () {
-                      selectEventRow(parentRow.key, true);
+                      if (state.standaloneTrace) {
+                        state.selectedRowKey = parentRow.key;
+                        renderAll();
+                      } else {
+                        selectEventRow(parentRow.key, true);
+                      }
                     },
                   },
                 })
@@ -3224,8 +6552,8 @@
   function renderAssertionsSection(b) {
     void b;
     const trial = getActiveTrial();
-    const sec = el("section", { id: "sec-assertions", className: "nb-section" }, [
-      el("h2", { className: "section-heading", text: "确定性断言与终态" }),
+    const sec = el("div", { id: "sec-assertions", className: "cmp-ev-panel" }, [
+      el("h3", { className: "sub-heading", text: "确定性断言与终态" }),
     ]);
     if (!trial) {
       sec.appendChild(el("p", { className: "muted-note", text: "当前未选择试验。" }));
@@ -3830,8 +7158,8 @@
   function renderAttributionSection(b) {
     void b;
     const trial = getActiveTrial();
-    const sec = el("section", { id: "sec-attribution", className: "nb-section" }, [
-      el("h2", { className: "section-heading", text: "观察性归因证据" }),
+    const sec = el("div", { id: "sec-attribution", className: "cmp-ev-panel" }, [
+      el("h3", { className: "sub-heading", text: "观察性归因证据" }),
     ]);
 
     sec.appendChild(
@@ -3936,8 +7264,8 @@
 
   function renderManifestSection(b) {
     const manifest = b.manifest || null;
-    const sec = el("section", { id: "sec-manifest", className: "nb-section" }, [
-      el("h2", { className: "section-heading", text: "变更清单（ChangeManifest）" }),
+    const sec = el("div", { id: "sec-manifest", className: "cmp-ev-panel" }, [
+      el("h3", { className: "sub-heading", text: "变更清单（ChangeManifest）" }),
     ]);
 
     if (!manifest) {
@@ -4046,11 +7374,10 @@
 
   function renderRawSection(b) {
     const trial = getActiveTrial();
-    const sec = el("section", { id: "sec-raw", className: "nb-section" }, [
-      el("h2", { className: "section-heading", text: "原始数据与导出" }),
+    const sec = el("div", { id: "sec-raw", className: "cmp-ev-panel" }, [
       el("p", {
         className: "muted-note",
-        text: "以下内容按需展开或下载。",
+        text: "以下内容按需展开或下载，原始 JSONL 会自动脱敏后展示。",
       }),
     ]);
 
@@ -4177,7 +7504,24 @@
       ])
     );
 
-    if (!state.bundle) return;
+    if (!state.bundle && !state.standaloneTrace) return;
+    if (state.standaloneTrace && !state.bundle) {
+      const row = getSelectedRow();
+      const trace = state.standaloneTrace;
+      const note = el("li", { className: "sidenote-item" }, [
+        el("strong", { text: "独立 Trace" }),
+        " ",
+        el("code", { text: trace.trace_id || state.selectedTracePath || "—" }),
+        " · ",
+        String(Array.isArray(trace.events) ? trace.events.length : 0),
+        " 个事件",
+      ]);
+      if (row && row.baseEv) {
+        note.appendChild(document.createTextNode(" · 当前 #" + row.step));
+      }
+      list.appendChild(note);
+      return;
+    }
     const b = state.bundle;
     const comp = computeCompleteness(b);
     const trial = getActiveTrial();
@@ -4259,7 +7603,7 @@
           " ",
           parts.join(" · "),
           " ",
-          el("a", { text: "查看总览", attrs: { href: "#sec-overview" } }),
+          el("a", { text: "查看结论", attrs: { href: "#layer-conclusion" } }),
         ])
       );
     }
@@ -4279,7 +7623,16 @@
           ? el("div", { className: "mono ink-muted", text: "usage: " + formatUsage(ev.usage) })
           : null,
         el("div", {}, [
-          el("a", { text: "定位至事件详情", attrs: { href: "#event-inspector" } }),
+          el("button", {
+            type: "button",
+            className: "stx-link-btn",
+            text: "定位至事件详情",
+            on: {
+              click: function () {
+                switchCompareEvidenceTab("traces", "event-inspector");
+              },
+            },
+          }),
         ]),
       ]);
       list.appendChild(evNote);
@@ -4290,6 +7643,62 @@
    * Interactions & Keyboard Navigation
    * -------------------------------------------------------------------------- */
 
+  function switchWorkspace(nextView) {
+    const view = nextView === "import" ? "import" : nextView === "trace" ? "trace" : "compare";
+    state.view = view;
+    if (view === "import") {
+      syncHash();
+      renderAll();
+      return;
+    }
+    if (view === "trace") {
+      if (state.selectedTracePath && !state.standaloneTrace) {
+        loadStandaloneTrace(state.selectedTracePath, state.selectedRowKey);
+      } else {
+        syncHash();
+        renderAll();
+        if (!state.traces.length && !state.traceLoading) {
+          loadTraces(state.selectedTracePath, state.selectedRowKey);
+        }
+      }
+      return;
+    }
+    state.selectedTracePath = null;
+    resetStandaloneState();
+    syncStandaloneShellClass();
+    if (state.bundle) {
+      syncHash();
+      renderAll();
+    } else if (state.selectedExpId) {
+      loadExperimentBundle(state.selectedExpId);
+    } else {
+      syncHash();
+      renderAll();
+      loadExperiments();
+    }
+  }
+
+  function switchCompareEvidenceTab(tab, scrollToId) {
+    const allowed = { traces: true, assertions: true, attribution: true, manifest: true };
+    const next = allowed[tab] ? tab : "traces";
+    if (state.compareEvidenceTab !== next) {
+      state.compareEvidenceTab = next;
+      if (state.bundle) {
+        const body = document.getElementById("article-body");
+        const oldEvidence = document.getElementById("layer-evidence");
+        if (body && oldEvidence && oldEvidence.parentNode) {
+          oldEvidence.parentNode.replaceChild(renderEvidenceLayer(state.bundle), oldEvidence);
+        } else {
+          renderBody();
+        }
+      }
+    }
+    if (scrollToId) {
+      const target = document.getElementById(scrollToId);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
   function selectTaskTrial(taskId, trialIndex, scrollToTraces) {
     state.selectedTaskId = taskId;
     state.selectedTrialIndex = trialIndex;
@@ -4298,14 +7707,33 @@
     syncHash();
     renderAll();
     if (scrollToTraces) {
-      const sec = document.getElementById("sec-traces");
-      if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+      switchCompareEvidenceTab("traces", "layer-evidence");
     }
   }
 
   function selectEventRow(rowKey, scrollIntoView, restoreFocus) {
     state.selectedRowKey = rowKey;
     syncHash();
+
+    if (state.compareEvidenceTab !== "traces" && state.bundle) {
+      state.compareEvidenceTab = "traces";
+      const oldEvidence = document.getElementById("layer-evidence");
+      if (oldEvidence && oldEvidence.parentNode) {
+        oldEvidence.parentNode.replaceChild(renderEvidenceLayer(state.bundle), oldEvidence);
+      } else {
+        renderBody();
+      }
+      renderSidenotes();
+      const jumpedRow = document.getElementById("trace-row-" + rowKey);
+      if (jumpedRow && scrollIntoView) {
+        jumpedRow.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      if (jumpedRow && restoreFocus) {
+        const firstBtn = jumpedRow.querySelector(".trace-row-btn");
+        if (firstBtn) firstBtn.focus({ preventScroll: true });
+      }
+      return;
+    }
 
     const trial = getActiveTrial();
     const existingInspector = document.getElementById("event-inspector");
@@ -4380,10 +7808,46 @@
 
   function handleKeyDown(e) {
     const tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : "";
+    if (e.key === "Escape") {
+      if (state.sidebarMobileOpen) {
+        e.preventDefault();
+        state.sidebarMobileOpen = false;
+        syncStandaloneShellClass();
+        return;
+      }
+      if (state.standaloneTrace && state.standaloneDrawerOpen) {
+        e.preventDefault();
+        setStandaloneDrawerOpen(false);
+        return;
+      }
+      if (tag === "input" && e.target.id === "stx-search-input") {
+        e.target.blur();
+        return;
+      }
+    }
     if (tag === "input" || tag === "textarea" || tag === "select" || e.metaKey || e.ctrlKey || e.altKey) {
       return;
     }
-    if (!state.bundle) return;
+    if (state.view === "trace" && state.standaloneTrace) {
+      if (e.key === "/") {
+        const searchEl = document.getElementById("stx-search-input");
+        if (searchEl) {
+          e.preventDefault();
+          if (state.standaloneLeftTab === "tree" && window.matchMedia("(max-width: 1199px)").matches) {
+            setStandaloneLeftTab("stream");
+          }
+          searchEl.focus();
+        }
+      } else if (e.key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        selectStandaloneEvent(1);
+      } else if (e.key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        selectStandaloneEvent(-1);
+      }
+      return;
+    }
+    if (state.view !== "compare" || !state.bundle) return;
     if (e.key === "j" || (e.key === "ArrowDown" && e.target && e.target.closest("#sec-traces"))) {
       e.preventDefault();
       moveEventSelection(1);
@@ -4407,27 +7871,131 @@
     }
   }
 
+  function toggleSidebar() {
+    const isMobile = window.matchMedia("(max-width: 899px)").matches;
+    if (isMobile) {
+      state.sidebarMobileOpen = !state.sidebarMobileOpen;
+    } else {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+    }
+    syncStandaloneShellClass();
+  }
+
   function syncDrawerDefaults() {
-    const dir = document.getElementById("dir-drawer");
-    const notes = document.getElementById("notes-drawer");
-    const isMobile = window.matchMedia("(max-width: 859px)").matches;
-    const isMedium = window.matchMedia("(max-width: 1219px)").matches;
-    if (dir) dir.open = !isMobile;
-    if (notes) notes.open = !isMedium;
+    const isMobile = window.matchMedia("(max-width: 899px)").matches;
+    if (!isMobile) {
+      state.sidebarMobileOpen = false;
+    }
+    syncStandaloneShellClass();
   }
 
   function collapseMobileDrawers() {
-    if (!window.matchMedia("(max-width: 859px)").matches) return;
-    const dir = document.getElementById("dir-drawer");
-    if (dir) dir.open = false;
+    if (!window.matchMedia("(max-width: 899px)").matches) return;
+    state.sidebarMobileOpen = false;
+    syncStandaloneShellClass();
+  }
+
+  function handleRouteChange() {
+    const raw = (typeof location !== "undefined" ? location.hash : "").replace(/^#/, "");
+    if (raw === "layer-raw" || raw === "sec-raw") {
+      state.rawLayerOpen = true;
+      const d = document.getElementById("layer-raw");
+      if (d) d.open = true;
+      return;
+    }
+    if (raw === "sec-traces" || raw === "sec-assertions" || raw === "sec-attribution" || raw === "sec-manifest") {
+      switchCompareEvidenceTab(raw.slice(4), "layer-evidence");
+      return;
+    }
+    if (!raw || raw.indexOf("=") === -1) return;
+
+    const h = readHashState();
+    const nextView = h.view || (h.trace ? "trace" : "compare");
+    if (nextView === "import") {
+      if (state.view !== "import") {
+        state.view = "import";
+        renderAll();
+      }
+      return;
+    }
+    if (h.filter) state.filterMode = h.filter;
+    if (h.trace && h.trace !== state.selectedTracePath) {
+      loadStandaloneTrace(h.trace, h.ev);
+    } else if (h.trace && state.standaloneTrace && h.ev !== undefined && h.ev !== state.selectedRowKey) {
+      selectStandaloneEventByKey(h.ev, { source: "hash" });
+    } else if (nextView === "trace" && !h.trace) {
+      state.view = "trace";
+      renderAll();
+      if (!state.traces.length && !state.traceLoading) loadTraces();
+    } else if (!h.trace && state.selectedTracePath) {
+      state.selectedTracePath = null;
+      resetStandaloneState();
+      syncStandaloneShellClass();
+      loadExperiments({ preferredExp: h.exp, preferredTask: h.task, preferredTrial: h.trial, preferredEv: h.ev });
+    } else if (h.exp && h.exp !== state.selectedExpId) {
+      loadExperimentBundle(h.exp, {
+        preferredTask: h.task,
+        preferredTrial: h.trial,
+        preferredEv: h.ev,
+      });
+    } else if (state.bundle && (h.task !== undefined || h.trial !== undefined || h.ev !== undefined)) {
+      ensureValidSelection({ task: h.task, trial: h.trial, ev: h.ev });
+      renderAll();
+    } else if (nextView === "compare" && state.view !== "compare") {
+      switchWorkspace("compare");
+    }
   }
 
   function boot() {
     syncDrawerDefaults();
-    const mqMobile = window.matchMedia("(max-width: 859px)");
-    const mqMedium = window.matchMedia("(max-width: 1219px)");
+    const mqMobile = window.matchMedia("(max-width: 899px)");
     if (mqMobile.addEventListener) mqMobile.addEventListener("change", syncDrawerDefaults);
-    if (mqMedium.addEventListener) mqMedium.addEventListener("change", syncDrawerDefaults);
+
+    const sidebarToggle = document.getElementById("sidebar-toggle-btn");
+    const sidebarClose = document.getElementById("sidebar-close-btn");
+    const sidebarBackdrop = document.getElementById("sidebar-backdrop");
+    if (sidebarToggle) sidebarToggle.addEventListener("click", toggleSidebar);
+    if (sidebarClose) {
+      sidebarClose.addEventListener("click", function () {
+        state.sidebarMobileOpen = false;
+        syncStandaloneShellClass();
+      });
+    }
+    if (sidebarBackdrop) {
+      sidebarBackdrop.addEventListener("click", function () {
+        state.sidebarMobileOpen = false;
+        syncStandaloneShellClass();
+      });
+    }
+
+    const brandLink = document.getElementById("brand-link");
+    if (brandLink) {
+      brandLink.addEventListener("click", function (e) {
+        e.preventDefault();
+        switchWorkspace("compare");
+        collapseMobileDrawers();
+      });
+    }
+
+    const wsLinks = document.querySelectorAll("[data-workspace-link]");
+    for (let i = 0; i < wsLinks.length; i++) {
+      wsLinks[i].addEventListener("click", function (e) {
+        const targetView = e.currentTarget.getAttribute("data-workspace-link");
+        if (!targetView) return;
+        e.preventDefault();
+        switchWorkspace(targetView);
+        collapseMobileDrawers();
+      });
+    }
+
+    const rawLayerNav = document.querySelector('[data-layer-link="raw"]');
+    if (rawLayerNav) {
+      rawLayerNav.addEventListener("click", function () {
+        state.rawLayerOpen = true;
+        const rawDetails = document.getElementById("layer-raw");
+        if (rawDetails) rawDetails.open = true;
+      });
+    }
 
     const railRefresh = document.getElementById("rail-refresh-btn");
     const topRefresh = document.getElementById("top-refresh-btn");
@@ -4438,36 +8006,39 @@
         preferredTask: state.selectedTaskId,
         preferredTrial: state.selectedTrialIndex,
         preferredEv: state.selectedRowKey,
+        preferredTrace: state.selectedTracePath,
       });
+      loadTraces(state.selectedTracePath, state.selectedRowKey);
     };
     if (railRefresh) railRefresh.addEventListener("click", refreshHandler);
     if (topRefresh) topRefresh.addEventListener("click", refreshHandler);
+    const traceRefresh = document.getElementById("trace-refresh-btn");
+    if (traceRefresh) {
+      traceRefresh.addEventListener("click", function () {
+        loadTraces(state.selectedTracePath, state.selectedRowKey);
+      });
+    }
 
     document.addEventListener("keydown", handleKeyDown);
-
-    window.addEventListener("hashchange", function () {
-      const h = readHashState();
-      if (h.filter) state.filterMode = h.filter;
-      if (h.exp && h.exp !== state.selectedExpId) {
-        loadExperimentBundle(h.exp, {
-          preferredTask: h.task,
-          preferredTrial: h.trial,
-          preferredEv: h.ev,
-        });
-      } else if (state.bundle && (h.task !== undefined || h.trial !== undefined || h.ev !== undefined)) {
-        ensureValidSelection({ task: h.task, trial: h.trial, ev: h.ev });
-        renderAll();
-      }
-    });
+    window.addEventListener("hashchange", handleRouteChange);
+    window.addEventListener("popstate", handleRouteChange);
 
     const initial = readHashState();
+    if (initial.view) state.view = initial.view;
+    else if (initial.trace) state.view = "trace";
     if (initial.filter) state.filterMode = initial.filter;
+    state.selectedTracePath = initial.trace || null;
+    syncWorkspaceRoute();
+    renderHeader();
+    renderTopbarContext();
     loadExperiments({
       preferredExp: initial.exp,
       preferredTask: initial.task,
       preferredTrial: initial.trial,
       preferredEv: initial.ev,
+      preferredTrace: initial.trace,
     });
+    loadTraces(initial.trace, initial.ev);
   }
 
   if (typeof document !== "undefined" && typeof window !== "undefined") {
@@ -4493,6 +8064,13 @@
       buildTrialIndex: buildTrialIndex,
       alignTraceEvents: alignTraceEvents,
       summarizeEventPayload: summarizeEventPayload,
+      classifyStandaloneEvent: classifyStandaloneEvent,
+      scrubStandaloneEventPayload: scrubStandaloneEventPayload,
+      scrubStandaloneTraceForExport: scrubStandaloneTraceForExport,
+      summarizeStandaloneEvent: summarizeStandaloneEvent,
+      buildStandaloneEventTree: buildStandaloneEventTree,
+      buildStandaloneTraceModel: buildStandaloneTraceModel,
+      filterStandaloneEvents: filterStandaloneEvents,
     };
   }
 })();

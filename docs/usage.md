@@ -25,6 +25,44 @@ trace-attribution check-regression --baseline-runs examples/fixtures/refund_base
 
 通过 `--evalset-dir` 或 `--promoted-tasks` 指定已晋升回归任务后，这些任务的失败会阻断门禁。`--fail-on-any-regression` 将一般任务退化也作为阻断条件。
 
+## 导入 Coding Agent Trace（Codex CLI / Claude Code）
+
+`import-agent` 将常见 Coding Agent 的本地事件文件转换为标准化 `Trace` JSON，输出可直接用于 `compare`、归因或放入实验目录 `runs/` 供 `assemble` 与 Web 展示复用。
+
+### Codex CLI JSON / JSONL
+
+```bash
+codex exec --json "检查退款幂等逻辑并运行单元测试" > codex-run.jsonl
+trace-attribution import-agent --source codex --input codex-run.jsonl --task-id refund-idem-check --agent-version codex@v1 --output out/codex-trace.json --json
+```
+
+输入兼容三种形式：UTF-8 JSONL 事件流（含可选 BOM）、单个 JSON 对象（单事件或 `{"events": [...]}` 包装对象）、JSON 数组。转换时提取 `user.message`、`assistant.message`、`command.execution`、`file.change`、`tool.call`、`tool.result`、`agent.error` 以及 `session`/`turn`/`step` 生命周期事件；私有推理字段会被剥离，密钥和常见个人信息会脱敏；未识别的事件保留为 `agent.*`，不会丢弃。
+
+未传 `--agent-version` 时，Codex 优先从记录中的 `agent_version`/`cli_version`/`codex_version`/`version`/`release` 提取，缺失时默认为 `codex@unknown`。
+
+### Claude Code / Langfuse 导出
+
+```bash
+trace-attribution import-agent --source langfuse --input examples/fixtures/langfuse_ui_trace_export.json --task-id refund-timeout-recovery --agent-version claude-code@imported --output out/claude-trace.json --json
+```
+
+`--source langfuse` 和自动识别到的 Langfuse 输入直接复用 `import-langfuse` 的解析、版本推导、分页检查、脱敏和 `passed=null` 语义，现有 `import-langfuse` 子命令行为保持不变。
+
+### 常用参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `--source` | `codex`、`langfuse` 或 `auto`，默认 `auto` |
+| `--input` | 必填，本地输入文件路径 |
+| `--output` | 可选，输出标准化 Trace JSON；省略时输出到 stdout |
+| `--task-id` | 必填，写入 `Trace.task_id` |
+| `--agent-version` | 可选，覆盖 `Trace.agent_version` |
+| `--trial-index` | 可选，写入 `Trace.trial_index`，默认 `0` |
+| `--passed` / `--failed` | 可选且互斥，未指定时保留 `passed=null` |
+| `--json` | 与 `--output` 配合时输出 JSON 格式的导入摘要 |
+
+默认不从模型回复、Shell `exit_code` 或 `turn.completed` 推断 `Trace.passed`。如需纳入实验汇总和 Web 页面，可将成对导入的 Trace 放入实验目录 `runs/`，并配套 `experiment.meta.json` 和 `manifest.json` 后运行 `trace-attribution assemble`。
+
 ## 导入 Langfuse 本地导出
 
 ```bash
@@ -137,10 +175,10 @@ trace-attribution assemble --experiment-dir out/live/my-refund-exp --promote --e
 ## 本地 Web
 
 ```bash
-trace-attribution serve --data-dir out/live --host 127.0.0.1 --port 8765
+trace-attribution serve --data-dir out --host 127.0.0.1 --port 8765
 ```
 
-打开 [本地页面](http://127.0.0.1:8765/)。服务仅允许 loopback 地址，提供只读浏览与文件下载。页面会读取指定目录下包含 `experiment.meta.json` 的实验子目录，空目录会显示空列表。
+打开 [本地页面](http://127.0.0.1:8765/)。服务仅允许 loopback 地址，提供只读浏览与文件下载。页面会读取指定目录下包含 `experiment.meta.json` 的实验子目录，也会发现包含 `events` 数组的标准化 Trace JSON。
 
 可通过 URL hash 定位到一次运行。
 
@@ -149,6 +187,16 @@ http://127.0.0.1:8765/#exp=my-refund-exp&task=refund-timeout-recovery&trial=0
 ```
 
 界面展示配对 Trace、首次分叉、规则归因、逐项断言、最终状态、评分历史与可用的 Langfuse 链接。
+
+### 单条 Trace 页面
+
+导入后的 Codex 或 Claude Code Trace 可以单独查看。启动服务时把 `--data-dir` 指向包含 Trace 文件的目录，页面左侧的“独立 Trace”列表会自动发现它们。
+
+```text
+http://127.0.0.1:8765/#trace=codex-historical-session.trace.json
+```
+
+单条页面展示 Trace 元数据、事件时间线、输入输出、工具结果、错误、Usage 和经过脱敏的完整 payload。嵌套目录中的 Trace 使用相同的 hash 方式，例如 `#trace=live/runs/example.json`。
 
 ## Langfuse 上传与回读
 

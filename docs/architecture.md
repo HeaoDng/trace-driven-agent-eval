@@ -27,6 +27,7 @@ flowchart TD
 | `schema.py` | Trace、Event、改动清单、运行结果及分析输出的数据结构 |
 | `io.py` | JSON / JSONL 读写、BOM 兼容、凭证和常见个人信息脱敏 |
 | `langfuse_adapter.py` | 将本地 Langfuse 导出转换为统一 Trace |
+| `agent_adapter.py` | 将 Codex CLI JSON/JSONL 转换为统一 Trace，并复用 `langfuse_adapter.py` 处理 Langfuse 导出 |
 | `diff_engine.py` | 归一化、事件对齐、父子关系比较及首次分叉定位 |
 | `attributor.py` | 类别信号、改动清单匹配、排序及证据输出 |
 | `metrics.py` | 多轮结果汇总、任务比较、回归门禁 |

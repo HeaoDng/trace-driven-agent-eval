@@ -42,6 +42,7 @@ flowchart LR
 | 真实实验 | 通过 DeepSeek Harness 调用模型，在受控退款 MCP 沙箱执行任务并保存证据 |
 | 离线重判 | 使用确定性判分器重新评估已保存记录，保留历史评分与版本信息 |
 | Langfuse | 导入本地 JSON，或将落盘实验上传并回读核对 observations 与 scores |
+| Coding Agent 接入 | `import-agent` 导入 Codex CLI JSON/JSONL 事件流，并复用 Langfuse adapter 导入 Claude Code 等导出 |
 | Web 展示 | 浏览实验、双版本 Trace、断言、最终状态、归因和评分修订记录，下载 JSON / JSONL |
 
 归因类别包括 `prompt`、`skill`、`action`、`tool_routing`、`context`、`environment`、`infra_noise` 和 `unknown`。Trace 中可见的 memory 与 experience 变化统一归入 `context`，编译成版本化 Skill 的经验归入 `skill`。
@@ -94,7 +95,22 @@ trace-attribution demo --json
 trace-attribution compare --baseline examples/fixtures/refund_baseline_trace.json --candidate examples/fixtures/refund_candidate_trace.json --manifest examples/fixtures/refund_change_manifest.json --baseline-runs examples/fixtures/refund_baseline_runs.jsonl --candidate-runs examples/fixtures/refund_candidate_runs.jsonl --json
 ```
 
-### 3. 获取真实模型 Trace
+### 3. 导入 Coding Agent Trace（Codex CLI / Claude Code）
+
+先录制 Codex CLI JSONL 事件流，再转换为标准化 Trace JSON：
+
+```bash
+codex exec --json "检查退款幂等逻辑并运行单元测试" > codex-run.jsonl
+trace-attribution import-agent --source codex --input codex-run.jsonl --task-id refund-idem-check --agent-version codex@v1 --output out/codex-trace.json --json
+```
+
+Claude Code 的 Langfuse 导出直接复用现有 Langfuse 解析逻辑，支持 `--source langfuse` 或 `--source auto`：
+
+```bash
+trace-attribution import-agent --source langfuse --input examples/fixtures/langfuse_ui_trace_export.json --task-id refund-timeout-recovery --agent-version claude-code@imported --output out/claude-trace.json --json
+```
+
+### 4. 获取真实模型 Trace
 
 在 PowerShell 中配置环境变量。Harness 可执行文件不在 PATH 时，可以设置 `DSH_EXE`。
 
@@ -106,7 +122,7 @@ python -m trace_attribution.live_runner --output-dir out/live/my-refund-exp --ta
 
 每次运行保存原始会话事件、标准化 Trace、独立运行证据和确定性断言结果。任务中的订单、退款与账务由本地受控沙箱提供。
 
-### 4. 查看 Web 页面
+### 5. 查看 Web 页面
 
 ```bash
 trace-attribution serve --data-dir out/live --port 8765

@@ -1,4 +1,4 @@
-"""CLI entrypoint: compare, promote, check-regression, import-langfuse, assemble, serve, upload-langfuse, demo."""
+"""CLI entrypoint: compare, promote, check-regression, import-langfuse, import-agent, assemble, serve, upload-langfuse, demo."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .agent_adapter import SUPPORTED_AGENT_SOURCES, load_agent_trace
 from .attributor import attribute_divergence
 from .diff_engine import diff_traces
 from .evalset_manager import load_promoted_task_ids, promote_case, verify_store_integrity
@@ -204,6 +205,70 @@ def _cmd_import_langfuse(args: argparse.Namespace) -> int:
             "passed": trace.passed,
             "redacted": True,
         }
+        _emit(summary, args.json)
+        return 0
+
+    _emit(payload, as_json=True)
+    return 0
+
+
+def _cmd_import_agent(args: argparse.Namespace) -> int:
+    if args.passed:
+        passed: bool | None = True
+    elif args.failed:
+        passed = False
+    else:
+        passed = None
+
+    try:
+        trace = load_agent_trace(
+            args.input,
+            source=args.source,
+            task_id=args.task_id,
+            agent_version=args.agent_version,
+            passed=passed,
+            trial_index=args.trial_index,
+            redact=True,
+        )
+    except (OSError, ValueError) as exc:
+        if args.json:
+            _emit({"error": str(exc)}, as_json=True)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    payload = trace.to_dict()
+    if args.output:
+        out_path = write_json(args.output, payload, redact=True)
+        lf_meta = trace.metadata.get("langfuse")
+        adapter_meta = trace.metadata.get("adapter")
+        if isinstance(lf_meta, dict):
+            summary: dict[str, Any] = {
+                "output": str(out_path),
+                "source": "langfuse",
+                "export_format": lf_meta.get("export_format"),
+                "trace_id": trace.trace_id,
+                "task_id": trace.task_id,
+                "agent_version": trace.agent_version,
+                "event_count": len(trace.events),
+                "passed": trace.passed,
+                "redacted": True,
+            }
+        else:
+            summary = {
+                "output": str(out_path),
+                "source": adapter_meta.get("source") if isinstance(adapter_meta, dict) else "codex",
+                "input_format": adapter_meta.get("input_format") if isinstance(adapter_meta, dict) else None,
+                "trace_id": trace.trace_id,
+                "task_id": trace.task_id,
+                "agent_version": trace.agent_version,
+                "event_count": len(trace.events),
+                "unknown_event_count": (
+                    adapter_meta.get("unknown_event_count", 0) if isinstance(adapter_meta, dict) else 0
+                ),
+                "passed": trace.passed,
+                "redacted": True,
+            }
         _emit(summary, args.json)
         return 0
 
@@ -442,6 +507,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_lf_pass.add_argument("--failed", action="store_true", help="Explicitly set Trace.passed=false.")
     p_lf.add_argument("--json", action="store_true", help="Emit import summary as JSON when --output is used.")
     p_lf.set_defaults(func=_cmd_import_langfuse)
+
+    p_ag = sub.add_parser(
+        "import-agent",
+        help="Convert a Codex CLI JSON/JSONL trace or Claude Code/Langfuse export into redacted Trace JSON.",
+        description=(
+            "Normalize local coding-agent trace exports into Trace JSON for compare, attribution, "
+            "and experiment bundles. Supports Codex CLI JSONL streams (e.g. "
+            "`codex exec --json \"...\" > codex-run.jsonl`), single JSON objects, JSON arrays, "
+            "and Langfuse UI/v2 exports (reusing import-langfuse semantics)."
+        ),
+    )
+    p_ag.add_argument(
+        "--source",
+        choices=SUPPORTED_AGENT_SOURCES,
+        default="auto",
+        help="Input trace source format: codex, langfuse, or auto (default: auto).",
+    )
+    p_ag.add_argument("--input", required=True, help="Path to local Codex JSON/JSONL or Langfuse JSON export.")
+    p_ag.add_argument(
+        "--output",
+        help="Optional output path for normalized Trace JSON (prints JSON to stdout if omitted).",
+    )
+    p_ag.add_argument("--task-id", required=True, help="Explicit task ID for the normalized Trace.")
+    p_ag.add_argument(
+        "--agent-version",
+        help="Optional agent_version override (Codex defaults to codex@unknown; Langfuse derives from release/version).",
+    )
+    p_ag.add_argument("--trial-index", type=int, default=0, help="Trial index for the normalized Trace (default: 0).")
+    p_ag_pass = p_ag.add_mutually_exclusive_group()
+    p_ag_pass.add_argument("--passed", action="store_true", help="Explicitly set Trace.passed=true.")
+    p_ag_pass.add_argument("--failed", action="store_true", help="Explicitly set Trace.passed=false.")
+    p_ag.add_argument("--json", action="store_true", help="Emit import summary as JSON when --output is used.")
+    p_ag.set_defaults(func=_cmd_import_agent)
 
     p_asm = sub.add_parser(
         "assemble",

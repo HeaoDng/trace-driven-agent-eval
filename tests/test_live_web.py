@@ -484,6 +484,148 @@ class TestWebServer(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=2)
 
+    def test_serves_standalone_trace_json_and_lists_trace_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "traces"
+            web_dir = Path(tmp) / "web"
+            web_dir.mkdir()
+            trace_path = data_dir / "codex-historical-session.trace.json"
+            _write_json(
+                trace_path,
+                _make_trace_dict(
+                    trace_id="codex-historical-session",
+                    task_id="historical",
+                    agent_version="codex-cli@0.147.0",
+                    trial_index=0,
+                    passed=True,
+                    secret_note="sk-standalone-secret-value-123456",
+                ),
+            )
+
+            server, thread = self._start_server(data_dir, web_dir)
+            try:
+                st, _, body = self._request(server, "GET", "/api/traces")
+                self.assertEqual(st, 200)
+                listing = json.loads(body)
+                self.assertEqual(len(listing["traces"]), 1)
+                self.assertEqual(listing["traces"][0]["path"], "codex-historical-session.trace.json")
+                self.assertEqual(listing["traces"][0]["event_count"], 2)
+
+                st, _, body = self._request(
+                    server,
+                    "GET",
+                    "/api/traces/codex-historical-session.trace.json",
+                )
+                self.assertEqual(st, 200)
+                payload = json.loads(body)
+                self.assertEqual(payload["trace_id"], "codex-historical-session")
+                self.assertNotIn("sk-standalone-secret-value-123456", body.decode("utf-8"))
+                self.assertEqual(payload["metadata"]["api_key"], "[REDACTED]")
+
+                st, _, _ = self._request(server, "GET", "/api/traces/../secret.json")
+                self.assertEqual(st, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_imports_codex_jsonl_into_redacted_trace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "traces"
+            web_dir = Path(tmp) / "web"
+            web_dir.mkdir()
+            fixture = (_PROJECT_ROOT / "examples" / "fixtures" / "codex_exec_sample.jsonl").read_text(
+                encoding="utf-8"
+            )
+
+            server, thread = self._start_server(data_dir, web_dir)
+            try:
+                body = json.dumps(
+                    {
+                        "filename": "codex-session.jsonl",
+                        "content": fixture,
+                        "task_id": "refund-zh",
+                        "agent_version": "codex-cli@test",
+                        "trial_index": 1,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                port = server.server_address[1]
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(
+                        "POST",
+                        "/api/traces/import/codex",
+                        body=body,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Content-Length": str(len(body)),
+                            "Origin": f"http://127.0.0.1:{port}",
+                        },
+                    )
+                    response = conn.getresponse()
+                    payload = json.loads(response.read())
+                finally:
+                    conn.close()
+
+                self.assertEqual(response.status, 201)
+                self.assertEqual(payload["task_id"], "refund-zh")
+                self.assertEqual(payload["trial_index"], 1)
+                self.assertGreater(payload["event_count"], 0)
+                imported = data_dir / payload["path"]
+                self.assertTrue(imported.is_file())
+                imported_text = imported.read_text(encoding="utf-8")
+                self.assertNotIn("sk-fake-codex-000000", imported_text)
+                self.assertNotIn("PRIVATE_COT_MUST_NOT_LEAK", imported_text)
+                self.assertIn("[REDACTED]", imported_text)
+                self.assertIn("agent.reasoning", imported_text)
+
+                st, _, listing_body = self._request(server, "GET", "/api/traces")
+                self.assertEqual(st, 200)
+                listing = json.loads(listing_body)
+                self.assertEqual(len(listing["traces"]), 1)
+                self.assertEqual(listing["traces"][0]["path"], payload["path"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_codex_import_rejects_cross_origin_and_bad_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "traces"
+            web_dir = Path(tmp) / "web"
+            web_dir.mkdir()
+            server, thread = self._start_server(data_dir, web_dir)
+            try:
+                port = server.server_address[1]
+                for origin, filename, expected in (
+                    ("https://evil.example", "ok.jsonl", 403),
+                    (f"http://127.0.0.1:{port}", "..\\escape.jsonl", 400),
+                    (f"http://127.0.0.1:{port}", "ok.txt", 400),
+                ):
+                    body = json.dumps({"filename": filename, "content": "{}\n"}).encode("utf-8")
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/api/traces/import/codex",
+                            body=body,
+                            headers={
+                                "Content-Type": "application/json",
+                                "Content-Length": str(len(body)),
+                                "Origin": origin,
+                            },
+                        )
+                        response = conn.getresponse()
+                        response.read()
+                    finally:
+                        conn.close()
+                    self.assertEqual(response.status, expected)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
     def test_refuses_non_loopback_host(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError):
@@ -673,6 +815,227 @@ assert.strictEqual(scrubbedLine.reasoning, "[已隐藏内部推理字段]");
         self.assertTrue(comp_events)
         for ev in comp_events:
             self.assertEqual(ev["payload"]["policyKey"], policy_key)
+
+    def test_standalone_trace_explorer_helpers_and_redaction(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is required to execute src/trace_attribution/web/app.js")
+
+        app_js = _PROJECT_ROOT / "src" / "trace_attribution" / "web" / "app.js"
+        js_script = r"""
+const assert = require("assert");
+const app = require(process.argv[1]);
+
+const expectedKinds = [
+  [{ type: "user.message", outcome: "ok" }, "user"],
+  [{ type: "assistant.message", outcome: "ok" }, "assistant"],
+  [{ type: "model.generation", outcome: "ok" }, "generation"],
+  [{ type: "tool.call", outcome: "ok" }, "tool_call"],
+  [{ type: "tool.result", outcome: "ok" }, "tool_result"],
+  [{ type: "command.execution", outcome: "ok" }, "command"],
+  [{ type: "file.change", outcome: "ok" }, "file_change"],
+  [{ type: "reasoning", outcome: "ok" }, "reasoning"],
+  [{ type: "agent.reasoning", outcome: "ok" }, "reasoning"],
+  [{ type: "agent.error", outcome: "error" }, "error"],
+  [{ type: "session.start", outcome: "ok" }, "lifecycle"],
+  [{ type: "agent.token_count", outcome: "ok" }, "noise"],
+];
+for (const [ev, kind] of expectedKinds) {
+  assert.strictEqual(app.classifyStandaloneEvent(ev).kind, kind, "kind mismatch for " + ev.type);
+}
+
+const trace = {
+  trace_id: "stx-test-1",
+  session_id: "sess-1",
+  task_id: "task-1",
+  agent_version: "codex-cli@1.0",
+  passed: null,
+  environment_config: { api_key: "sk-env-leak-1111111111", model: "gpt-test" },
+  metadata: { final_response: "ok", token: "tok-meta-leak-222222" },
+  events: [
+    {
+      seq: 1,
+      event_id: "s1",
+      parent_event_id: null,
+      type: "session.start",
+      source: "runtime",
+      outcome: "ok",
+      timestamp: "2026-12-29T00:00:00.000Z",
+      payload: { model: "gpt-test" },
+      usage: {},
+    },
+    {
+      seq: 2,
+      event_id: "u1",
+      parent_event_id: "s1",
+      type: "user.message",
+      source: "prompt",
+      outcome: "ok",
+      timestamp: "2026-12-29T00:00:01.000Z",
+      payload: { text: "Check Bearer secret-bearer-333333 and fix bug" },
+      usage: {},
+    },
+    {
+      seq: 3,
+      event_id: "r1",
+      parent_event_id: "s1",
+      type: "reasoning",
+      source: "codex",
+      outcome: "ok",
+      timestamp: "2026-12-29T00:00:02.000Z",
+      payload: { text: "TOP_SECRET_COT_TEXT_444", summary: "HIDDEN_SUMMARY_555", redacted: true },
+      usage: {},
+    },
+    {
+      seq: 4,
+      event_id: "tc1",
+      parent_event_id: "s1",
+      type: "tool.call",
+      source: "action",
+      outcome: "ok",
+      timestamp: "2026-12-29T00:00:03.000Z",
+      payload: { tool: "write_file", arguments: { path: "a.py", api_key: "sk-arg-leak-6666666666" } },
+      usage: { input_tokens: 100, output_tokens: 20 },
+    },
+    {
+      seq: 5,
+      event_id: "tr1",
+      parent_event_id: "tc1",
+      type: "tool.result",
+      source: "action",
+      outcome: "error",
+      timestamp: "2026-12-29T00:00:04.500Z",
+      payload: { tool: "write_file", error: "permission denied" },
+      usage: {},
+    },
+    {
+      seq: 6,
+      event_id: "c1",
+      parent_event_id: "s1",
+      type: "command.execution",
+      source: "action",
+      outcome: "ok",
+      timestamp: "2026-12-29T00:00:05.000Z",
+      payload: { command: "python -m unittest", exit_code: 0, output: "OK" },
+      usage: {},
+    },
+    {
+      seq: 7,
+      event_id: "f1",
+      parent_event_id: "s1",
+      type: "file.change",
+      source: "action",
+      outcome: "ok",
+      timestamp: "2026-12-29T00:00:06.000Z",
+      payload: { changes: [{ path: "src/app.py", kind: "update" }], paths: ["src/app.py"] },
+      usage: {},
+    },
+    {
+      seq: 8,
+      event_id: "n1",
+      parent_event_id: "s1",
+      type: "agent.token_count",
+      source: "codex",
+      outcome: "ok",
+      timestamp: "2026-12-29T00:00:06.500Z",
+      payload: { total: 120 },
+      usage: {},
+    },
+    {
+      seq: 9,
+      event_id: "a1",
+      parent_event_id: "missing-parent",
+      type: "assistant.message",
+      source: "prompt",
+      outcome: "ok",
+      timestamp: "2026-12-29T00:00:07.000Z",
+      payload: { text: "Done", reasoning_content: "HIDDEN_ASSISTANT_COT_777" },
+      usage: {},
+    },
+    // Duplicate event_id and cycle guard checks.
+    {
+      seq: 10,
+      event_id: "a1",
+      parent_event_id: "cyc2",
+      type: "agent.web_search",
+      source: "codex",
+      outcome: "ok",
+      payload: { query: "docs" },
+      usage: {},
+    },
+    {
+      seq: 11,
+      event_id: "cyc2",
+      parent_event_id: "a1",
+      type: "agent.web_search",
+      source: "codex",
+      outcome: "ok",
+      payload: { query: "docs2" },
+      usage: {},
+    },
+  ],
+};
+
+const model = app.buildStandaloneTraceModel(trace);
+assert.strictEqual(model.entries.length, 11);
+assert.strictEqual(model.summary.noiseCount, 1);
+assert.strictEqual(model.summary.errorCount, 1);
+assert.strictEqual(model.summary.reasoningCount, 1);
+assert.strictEqual(model.summary.spanMs, 7000);
+assert.strictEqual(model.summary.durationMs, null);
+assert.strictEqual(model.byKey.get("tr1").relMs, 4500);
+assert.strictEqual(model.byKey.get("a1").key, "a1");
+assert.strictEqual(model.byKey.get("a1#2").key, "a1#2");
+
+// Root contains s1, orphan a1, and cycle-broken node without losing any events.
+const rootIds = model.tree.roots.map((n) => n.key);
+assert.ok(rootIds.includes("s1"));
+assert.ok(rootIds.includes("a1"));
+assert.strictEqual(model.tree.nodesByKey.get("s1").hasErrorInSubtree, true);
+assert.strictEqual(model.tree.nodesByKey.get("tc1").hasErrorInSubtree, true);
+assert.strictEqual(model.tree.nodesByKey.get("tc1").children[0].key, "tr1");
+assert.strictEqual(model.tree.nodesByKey.get("u1").hasErrorInSubtree, false);
+
+// Ensure secrets and private reasoning never appear in cleanPayload, preview, searchText, or export.
+const forbidden = [
+  "sk-env-leak-1111111111",
+  "tok-meta-leak-222222",
+  "secret-bearer-333333",
+  "TOP_SECRET_COT_TEXT_444",
+  "HIDDEN_SUMMARY_555",
+  "sk-arg-leak-6666666666",
+  "HIDDEN_ASSISTANT_COT_777",
+];
+for (const e of model.entries) {
+  const dump = JSON.stringify({ p: e.cleanPayload, preview: e.preview, s: e.searchText });
+  for (const bad of forbidden) {
+    assert.ok(!dump.includes(bad), "leaked " + bad + " in event " + e.key);
+  }
+}
+const exported = JSON.stringify(app.scrubStandaloneTraceForExport(trace));
+for (const bad of forbidden) {
+  assert.ok(!exported.includes(bad), "leaked " + bad + " in export");
+}
+
+// Filters work against redacted search text and event categories.
+assert.strictEqual(app.filterStandaloneEvents(model.entries, { search: "TOP_SECRET_COT_TEXT_444" }).length, 0);
+assert.strictEqual(app.filterStandaloneEvents(model.entries, { search: "sk-arg-leak" }).length, 0);
+assert.strictEqual(app.filterStandaloneEvents(model.entries, { category: "conversation" }).length, 2);
+assert.strictEqual(app.filterStandaloneEvents(model.entries, { category: "tool" }).length, 4);
+assert.strictEqual(app.filterStandaloneEvents(model.entries, { category: "reasoning" }).length, 1);
+assert.strictEqual(app.filterStandaloneEvents(model.entries, { category: "error" }).length, 1);
+assert.strictEqual(app.filterStandaloneEvents(model.entries, { hideNoise: true }).length, 10);
+assert.strictEqual(app.filterStandaloneEvents(model.entries, { exactType: "command" }).length, 1);
+assert.strictEqual(app.filterStandaloneEvents(model.entries, { search: "write_file" }).length, 2);
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", js_script, str(app_js)],
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"node stderr:\n{proc.stderr}")
 
 
 class TestLangfuseLive(unittest.TestCase):
