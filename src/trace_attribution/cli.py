@@ -15,6 +15,12 @@ from .diff_engine import diff_traces
 from .evalset_manager import load_promoted_task_ids, promote_case, verify_store_integrity
 from .experiments import assemble_experiment
 from .io import load_manifest, load_run_results, load_trace, read_json, redact_value, write_json
+from .invariants import (
+    check_pair_spikes,
+    check_trace_invariants,
+    load_invariants_config,
+    resolve_task_invariants,
+)
 from .langfuse_adapter import load_langfuse_trace
 from .langfuse_live import LangfuseError, upload_experiment
 from .metrics import check_regression_gate, compare_runs, compute_task_metrics
@@ -53,13 +59,31 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     baseline = load_trace(args.baseline)
     candidate = load_trace(args.candidate)
     manifest = load_manifest(args.manifest) if args.manifest else None
+    extra_keys = _parse_promoted_arg(args.semantic_keys)
     diff = diff_traces(
         baseline,
         candidate,
         context_window=args.context_window,
-        extra_semantic_keys=_parse_promoted_arg(args.semantic_keys),
+        extra_semantic_keys=extra_keys,
     )
     attribution = attribute_divergence(diff, manifest)
+    invariants_cfg = load_invariants_config(args.invariants) if args.invariants else None
+    task_rules = resolve_task_invariants(invariants_cfg, diff.task_id)
+    inv_checks = check_trace_invariants(
+        candidate,
+        rules=task_rules,
+        extra_semantic_keys=extra_keys,
+        force_blocking=args.fail_on_invariants,
+    )
+    spike_checks = check_pair_spikes(
+        baseline,
+        candidate,
+        force_blocking=args.fail_on_invariants,
+    )
+    blocking_failed = any(
+        not item["passed"] and item["blocking"]
+        for item in (*inv_checks, *spike_checks)
+    )
 
     report: dict[str, Any] = {
         "task_id": diff.task_id,
@@ -70,12 +94,17 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         "removed_count": len(diff.removed),
         "changed_count": len(diff.changed),
         "first_divergence": diff.first_divergence.to_dict() if diff.first_divergence else None,
+        "first_behavioral_divergence": (
+            diff.first_behavioral_divergence.to_dict() if diff.first_behavioral_divergence else None
+        ),
         "environment_diffs": diff.environment_diffs,
         "final_state_diffs": diff.final_state_diffs,
         "attribution_method": "rule_based_matching",
         "attribution_note": _ATTRIBUTION_NOTE,
         "causal_status": "unverified",
         "attribution": attribution.to_dict(),
+        "invariants": inv_checks,
+        "spike_alerts": spike_checks,
     }
     if args.baseline_runs and args.candidate_runs:
         base_runs = load_run_results(args.baseline_runs)
@@ -83,7 +112,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         report["metrics_comparison"] = [c.to_dict() for c in compare_runs(base_runs, cand_runs)]
 
     _emit(report, args.json)
-    return 0
+    return 1 if blocking_failed else 0
 
 
 def _cmd_check_regression(args: argparse.Namespace) -> int:
@@ -291,12 +320,15 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         _emit({"error": "--promote requires --evalset-dir"}, args.json)
         return 1
     try:
+        invariants_cfg = load_invariants_config(args.invariants) if args.invariants else None
         bundle = assemble_experiment(
             args.experiment_dir,
             write=args.write,
             evalset_dir=args.evalset_dir,
             confidence_threshold=args.threshold,
             auto_promote=args.promote,
+            invariants=invariants_cfg,
+            fail_on_invariants=args.fail_on_invariants,
         )
     except (OSError, ValueError) as exc:
         _emit({"error": str(exc)}, args.json)
@@ -473,6 +505,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--semantic-keys",
         help="Optional comma-separated extra key names preserved verbatim during diff normalization (e.g. ticket_id,pr_number).",
     )
+    p_cmp.add_argument("--invariants", help="Optional JSON file declaring trajectory invariants.")
+    p_cmp.add_argument(
+        "--fail-on-invariants",
+        action="store_true",
+        help="Exit 1 when any invariant check, loop check, or spike alert fails.",
+    )
     p_cmp.add_argument("--json", action="store_true")
     p_cmp.set_defaults(func=_cmd_compare)
 
@@ -568,6 +606,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--evalset-dir", help="Optional regression evalset directory for promoted tasks / promotion.")
     p_asm.add_argument("--promote", action="store_true", help="Promote eligible challenge tasks (requires --evalset-dir).")
     p_asm.add_argument("--threshold", type=float, default=0.7)
+    p_asm.add_argument("--invariants", help="Optional JSON file declaring trajectory invariants.")
+    p_asm.add_argument(
+        "--fail-on-invariants",
+        action="store_true",
+        help="Block the gate when any invariant check, loop check, or spike alert fails.",
+    )
     p_asm.add_argument("--strict", action="store_true", help="Exit 1 when the regression/completeness gate fails.")
     p_asm.add_argument("--json", action="store_true")
     p_asm.set_defaults(func=_cmd_assemble)

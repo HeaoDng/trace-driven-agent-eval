@@ -19,6 +19,11 @@ from .evalset_manager import (
     verify_store_integrity,
 )
 from .io import load_manifest, load_trace, read_json, redact_text, redact_value
+from .invariants import (
+    check_pair_spikes,
+    check_trace_invariants,
+    resolve_task_invariants,
+)
 from .metrics import check_regression_gate, compare_runs, compute_task_metrics
 from .schema import (
     AttributionResult,
@@ -475,6 +480,8 @@ def assemble_experiment(
     evalset_dir: str | Path | None = None,
     confidence_threshold: float = 0.7,
     auto_promote: bool = False,
+    invariants: dict[str, Any] | None = None,
+    fail_on_invariants: bool = False,
 ) -> dict[str, Any]:
     """Assemble an on-disk live experiment directory into the contract bundle dict."""
     exp_path = Path(experiment_dir).resolve()
@@ -698,6 +705,14 @@ def assemble_experiment(
     comparisons: list[dict[str, Any]] = []
     comparisons_by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
     infra_attribution_notes: list[str] = []
+    blocking_invariant_notes: list[str] = []
+    diagnostics_summary = {
+        "repeat_loop_count": 0,
+        "step_spike_count": 0,
+        "usage_spike_count": 0,
+        "invariant_warning_count": 0,
+        "invariant_blocking_failure_count": 0,
+    }
 
     if baseline_version and candidate_version and baseline_version != candidate_version:
         for tid, trial_idx in pair_keys:
@@ -714,6 +729,34 @@ def assemble_experiment(
                 extra_semantic_keys=extra_semantic_keys,
             )
             attribution = attribute_divergence(diff, manifest)
+            task_rules = resolve_task_invariants(invariants, tid)
+            inv_checks = check_trace_invariants(
+                cand_trace,
+                rules=task_rules,
+                extra_semantic_keys=extra_semantic_keys,
+                force_blocking=fail_on_invariants,
+            )
+            spike_checks = check_pair_spikes(
+                base_trace,
+                cand_trace,
+                force_blocking=fail_on_invariants,
+            )
+            for check in (*inv_checks, *spike_checks):
+                if check["passed"]:
+                    continue
+                if check["name"] == "repeat_tool_loop":
+                    diagnostics_summary["repeat_loop_count"] += 1
+                elif check["name"] == "step_count_spike":
+                    diagnostics_summary["step_spike_count"] += 1
+                elif check["name"] == "token_usage_spike":
+                    diagnostics_summary["usage_spike_count"] += 1
+                if check["blocking"]:
+                    diagnostics_summary["invariant_blocking_failure_count"] += 1
+                    blocking_invariant_notes.append(
+                        f"{tid}/t{trial_idx} ({cand_trace.trace_id}): {check['name']} - {check['message']}"
+                    )
+                else:
+                    diagnostics_summary["invariant_warning_count"] += 1
             if attribution.category == "infra_noise":
                 infra_attribution_notes.append(
                     f"{tid}/t{trial_idx} ({base_trace.trace_id} vs {cand_trace.trace_id}): "
@@ -726,6 +769,8 @@ def assemble_experiment(
                 "candidate_trace_id": cand_trace.trace_id,
                 "diff": redact_value(diff.to_dict()),
                 "attribution": redact_value(attribution.to_dict()),
+                "invariants": redact_value(inv_checks),
+                "spike_alerts": redact_value(spike_checks),
                 "causal_status": "unverified",
             }
             comparisons.append(entry)
@@ -776,6 +821,10 @@ def assemble_experiment(
     if infra_attribution_notes:
         gate_reasons.append(
             f"infra_noise attribution detected in {len(infra_attribution_notes)} comparison(s)"
+        )
+    if blocking_invariant_notes:
+        gate_reasons.append(
+            f"blocking invariant/diagnostic failure(s): {len(blocking_invariant_notes)}"
         )
 
     gate = RegressionGateResult(
@@ -934,6 +983,7 @@ def assemble_experiment(
             "missing_runs": missing_runs,
         },
         "promotions": promotions,
+        "diagnostics_summary": diagnostics_summary,
         "langfuse": {
             "uploaded_count": uploaded_count,
             "failed_count": failed_count,

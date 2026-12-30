@@ -296,6 +296,7 @@ class TraceDiff:
     first_divergence: FirstDivergence | None
     baseline_error: str | None = None
     candidate_error: str | None = None
+    first_behavioral_divergence: FirstDivergence | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -325,6 +326,8 @@ class TaskPassMetrics:
     pass_at_k: bool
     pass_pow_k: bool
     is_flaky: bool
+    wilson_ci_95: list[float] | None = None
+    sample_size_warning: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -343,6 +343,68 @@ def _window_after_insert(events: list[dict[str, Any]], index: int | None, window
     return events[index : min(len(events), index + window)]
 
 
+DEFAULT_ANCHOR_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "prompt.system",
+        "session.start",
+        "turn.start",
+        "step.start",
+        "step.end",
+        "turn.end",
+    }
+)
+
+
+_SYSTEM_REMINDER_ONLY_RE = re.compile(r"^\s*<system-reminder>[\s\S]*</system-reminder>\s*$", re.IGNORECASE)
+
+
+def _is_anchor_event_diff(event_diff: EventDiff, anchor_event_types: frozenset[str]) -> bool:
+    """Return True only when every present side of event_diff is an anchor/lifecycle event
+    or a harness-injected ``<system-reminder>`` wrapper message."""
+    events = [ev for ev in (event_diff.baseline_event, event_diff.candidate_event) if ev is not None]
+    if not events:
+        return False
+    for ev in events:
+        ev_type = str(ev.get("type", "")).lower()
+        if ev_type in anchor_event_types:
+            continue
+        if ev_type == "user.message":
+            payload = ev.get("payload")
+            text = payload.get("text") if isinstance(payload, dict) else None
+            if isinstance(text, str) and _SYSTEM_REMINDER_ONLY_RE.match(text):
+                continue
+        return False
+    return True
+
+
+def _build_first_divergence(
+    first: EventDiff,
+    base_norm: list[dict[str, Any]],
+    cand_norm: list[dict[str, Any]],
+    context_window: int,
+) -> FirstDivergence:
+    if first.kind == "added":
+        after_b = _window_after_insert(base_norm, first.baseline_index, context_window)
+        after_c = _window_slice(cand_norm, first.candidate_index, context_window, before=False)
+    elif first.kind == "removed":
+        after_b = _window_slice(base_norm, first.baseline_index, context_window, before=False)
+        after_c = _window_after_insert(cand_norm, first.candidate_index, context_window)
+    else:
+        after_b = _window_slice(base_norm, first.baseline_index, context_window, before=False)
+        after_c = _window_slice(cand_norm, first.candidate_index, context_window, before=False)
+    return FirstDivergence(
+        kind=first.kind,
+        baseline_index=first.baseline_index,
+        candidate_index=first.candidate_index,
+        summary=_summarize_divergence(first),
+        event_diff=first,
+        before_baseline=_window_slice(base_norm, first.baseline_index, context_window, before=True),
+        before_candidate=_window_slice(cand_norm, first.candidate_index, context_window, before=True),
+        after_baseline=after_b,
+        after_candidate=after_c,
+    )
+
+
 def diff_traces(
     baseline: Trace,
     candidate: Trace,
@@ -351,6 +413,7 @@ def diff_traces(
     volatile_keys: frozenset[str] = DEFAULT_VOLATILE_KEYS,
     normalize_uuids: bool = True,
     extra_semantic_keys: Iterable[str] | None = None,
+    anchor_event_types: frozenset[str] = DEFAULT_ANCHOR_EVENT_TYPES,
 ) -> TraceDiff:
     """Compare baseline and candidate traces and identify the first divergence."""
     active_semantic = _resolve_semantic_keys(extra_semantic_keys)
@@ -586,35 +649,37 @@ def diff_traces(
     )
 
     first_div: FirstDivergence | None = None
-    if all_diffs:
-        first = all_diffs[0]
-        if first.kind == "added":
-            after_b = _window_after_insert(base_norm, first.baseline_index, context_window)
-            after_c = _window_slice(cand_norm, first.candidate_index, context_window, before=False)
-        elif first.kind == "removed":
-            after_b = _window_slice(base_norm, first.baseline_index, context_window, before=False)
-            after_c = _window_after_insert(cand_norm, first.candidate_index, context_window)
-        else:
-            after_b = _window_slice(base_norm, first.baseline_index, context_window, before=False)
-            after_c = _window_slice(cand_norm, first.candidate_index, context_window, before=False)
-        first_div = FirstDivergence(
-            kind=first.kind,
-            baseline_index=first.baseline_index,
-            candidate_index=first.candidate_index,
-            summary=_summarize_divergence(first),
-            event_diff=first,
-            before_baseline=_window_slice(base_norm, first.baseline_index, context_window, before=True),
-            before_candidate=_window_slice(cand_norm, first.candidate_index, context_window, before=True),
-            after_baseline=after_b,
-            after_candidate=after_c,
-        )
-    elif final_diffs:
+    final_state_div: FirstDivergence | None = None
+    if final_diffs:
         keys = ", ".join(sorted(final_diffs.keys()))
-        first_div = FirstDivergence(
+        final_state_div = FirstDivergence(
             kind="final_state",
             baseline_index=None,
             candidate_index=None,
             summary=f"Event sequences match after normalization; final_state differs: {keys}",
+            event_diff=None,
+            before_baseline=base_norm[-context_window:] if context_window > 0 else [],
+            before_candidate=cand_norm[-context_window:] if context_window > 0 else [],
+        )
+    if all_diffs:
+        first_div = _build_first_divergence(all_diffs[0], base_norm, cand_norm, context_window)
+    elif final_state_div is not None:
+        first_div = final_state_div
+
+    normalized_anchors = frozenset(t.lower() for t in anchor_event_types)
+    behavioral_diffs = [ed for ed in all_diffs if not _is_anchor_event_diff(ed, normalized_anchors)]
+    first_behavioral_div: FirstDivergence | None = None
+    if behavioral_diffs:
+        first_behavioral_div = _build_first_divergence(
+            behavioral_diffs[0], base_norm, cand_norm, context_window
+        )
+    elif final_diffs:
+        keys = ", ".join(sorted(final_diffs.keys()))
+        first_behavioral_div = FirstDivergence(
+            kind="final_state",
+            baseline_index=None,
+            candidate_index=None,
+            summary=f"No non-anchor event divergence; final_state differs: {keys}",
             event_diff=None,
             before_baseline=base_norm[-context_window:] if context_window > 0 else [],
             before_candidate=cand_norm[-context_window:] if context_window > 0 else [],
@@ -635,4 +700,5 @@ def diff_traces(
         first_divergence=first_div,
         baseline_error=baseline.error,
         candidate_error=candidate.error,
+        first_behavioral_divergence=first_behavioral_div,
     )

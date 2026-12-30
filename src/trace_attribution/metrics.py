@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
+import math
 
 from .schema import (
     RegressionGateResult,
@@ -11,6 +12,22 @@ from .schema import (
     TaskComparison,
     TaskPassMetrics,
 )
+
+SMALL_SAMPLE_THRESHOLD = 5
+_WILSON_Z_95 = 1.959963984540054
+
+
+def wilson_ci_95(pass_count: int, k: int) -> list[float]:
+    """Compute the 95% Wilson score confidence interval [low, high] for pass_count/k."""
+    if k <= 0:
+        return [0.0, 0.0]
+    p = pass_count / k
+    z = _WILSON_Z_95
+    z2 = z * z
+    denom = 1.0 + z2 / k
+    center = (p + z2 / (2.0 * k)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * k)) / k)) / denom
+    return [round(max(0.0, center - half), 4), round(min(1.0, center + half), 4)]
 
 
 def _sorted_runs(runs: Sequence[RunResult]) -> list[RunResult]:
@@ -37,6 +54,13 @@ def compute_task_metrics(task_id: str, runs: Sequence[RunResult]) -> TaskPassMet
     ordered = _sorted_runs(runs)
     k = len(ordered)
     pass_count = sum(1 for r in ordered if r.passed)
+    ci = wilson_ci_95(pass_count, k)
+    warning = (
+        f"small sample (k={k} < {SMALL_SAMPLE_THRESHOLD}): Wilson 95% CI is "
+        f"[{ci[0]:.4f}, {ci[1]:.4f}]; observed pass^k may reflect variance"
+        if k < SMALL_SAMPLE_THRESHOLD
+        else None
+    )
     return TaskPassMetrics(
         task_id=task_id,
         agent_version=ordered[0].agent_version,
@@ -47,6 +71,8 @@ def compute_task_metrics(task_id: str, runs: Sequence[RunResult]) -> TaskPassMet
         pass_at_k=pass_count > 0,
         pass_pow_k=pass_count == k,
         is_flaky=0 < pass_count < k,
+        wilson_ci_95=ci,
+        sample_size_warning=warning,
     )
 
 
