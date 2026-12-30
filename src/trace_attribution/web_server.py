@@ -17,9 +17,16 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .agent_adapter import load_agent_trace
+from .annotations import (
+    delete_annotation,
+    export_annotations_jsonl,
+    list_active_annotations,
+    summarize_annotations,
+    upsert_annotation,
+)
 from .experiments import (
     ExperimentFormatError,
     assemble_experiment,
@@ -34,6 +41,10 @@ from .io import read_json, redact_text, redact_value
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 CODEX_IMPORT_ENDPOINT = "/api/traces/import/codex"
+ANNOTATIONS_ENDPOINT = "/api/annotations"
+ANNOTATIONS_DELETE_ENDPOINT = "/api/annotations/delete"
+ANNOTATIONS_EXPORT_ENDPOINT = "/api/annotations/export"
+MAX_ANNOTATION_BODY_BYTES = 1024 * 1024
 CODEX_IMPORTS_DIRNAME = "imports"
 MAX_CODEX_IMPORT_BODY_BYTES = 20 * 1024 * 1024
 MAX_CODEX_IMPORT_CONTENT_BYTES = 16 * 1024 * 1024
@@ -686,6 +697,117 @@ def _make_handler() -> type[BaseHTTPRequestHandler]:
             }
             self._send_json(HTTPStatus.CREATED, response_payload)
 
+        def _read_json_post_body(self, max_bytes: int) -> dict[str, Any] | None:
+            ok, reason = self._check_loopback_post_origin()
+            if not ok:
+                self._send_error_json(HTTPStatus.FORBIDDEN, reason)
+                return None
+
+            content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                self._send_error_json(
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    "Content-Type must be application/json",
+                )
+                return None
+
+            transfer_encoding = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+            if transfer_encoding:
+                self._send_error_json(
+                    HTTPStatus.LENGTH_REQUIRED,
+                    "Chunked transfer encoding is not supported; send Content-Length",
+                )
+                return None
+
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                self._send_error_json(HTTPStatus.LENGTH_REQUIRED, "Content-Length header is required")
+                return None
+            try:
+                content_length = int(raw_len.strip())
+            except ValueError:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid Content-Length header")
+                return None
+            if content_length <= 0:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "Request body must not be empty")
+                return None
+            if content_length > max_bytes:
+                self._send_error_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    f"Request body exceeds {max_bytes} byte limit",
+                )
+                return None
+
+            raw_body = self.rfile.read(content_length)
+            if len(raw_body) != content_length:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "Incomplete request body")
+                return None
+            try:
+                req_obj = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, f"Invalid JSON request body: {exc}")
+                return None
+            if not isinstance(req_obj, dict):
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "Request JSON must be an object")
+                return None
+            return req_obj
+
+        def _handle_annotation_upsert(self) -> None:
+            req_obj = self._read_json_post_body(MAX_ANNOTATION_BODY_BYTES)
+            if req_obj is None:
+                return
+            try:
+                record, created = upsert_annotation(self.server.data_dir, req_obj)
+                all_items = list_active_annotations(self.server.data_dir)
+                summary = summarize_annotations(all_items)
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            except OSError as exc:
+                self._send_error_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    f"Failed to persist annotation: {type(exc).__name__}",
+                )
+                return
+            self._send_json(
+                HTTPStatus.CREATED if created else HTTPStatus.OK,
+                {"annotation": record, "created": created, "summary": summary},
+            )
+
+        def _handle_annotation_delete(self) -> None:
+            req_obj = self._read_json_post_body(MAX_ANNOTATION_BODY_BYTES)
+            if req_obj is None:
+                return
+            target_key = req_obj.get("target_key")
+            annotation_id = req_obj.get("annotation_id")
+            if target_key is not None and not isinstance(target_key, str):
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "target_key must be a string")
+                return
+            if annotation_id is not None and not isinstance(annotation_id, str):
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "annotation_id must be a string")
+                return
+            try:
+                tombstone = delete_annotation(
+                    self.server.data_dir,
+                    target_key=target_key.strip() if isinstance(target_key, str) and target_key.strip() else None,
+                    annotation_id=annotation_id.strip() if isinstance(annotation_id, str) and annotation_id.strip() else None,
+                )
+                all_items = list_active_annotations(self.server.data_dir)
+                summary = summarize_annotations(all_items)
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+            except OSError as exc:
+                self._send_error_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    f"Failed to delete annotation: {type(exc).__name__}",
+                )
+                return
+            if tombstone is None:
+                self._send_error_json(HTTPStatus.NOT_FOUND, "Annotation not found")
+                return
+            self._send_json(HTTPStatus.OK, {"deleted": tombstone, "summary": summary})
+
         def do_POST(self) -> None:
             parsed = urlsplit(self.path)
             if _has_traversal_syntax(parsed.path):
@@ -693,6 +815,12 @@ def _make_handler() -> type[BaseHTTPRequestHandler]:
                 return
             if parsed.path == CODEX_IMPORT_ENDPOINT:
                 self._handle_codex_import()
+                return
+            if parsed.path == ANNOTATIONS_ENDPOINT:
+                self._handle_annotation_upsert()
+                return
+            if parsed.path == ANNOTATIONS_DELETE_ENDPOINT:
+                self._handle_annotation_delete()
                 return
             self._reject_write_method()
 
@@ -724,6 +852,53 @@ def _make_handler() -> type[BaseHTTPRequestHandler]:
 
             if raw_path == "/api/health":
                 self._send_json(HTTPStatus.OK, {"status": "ok"}, head_only=head_only)
+                return
+
+            if raw_path == ANNOTATIONS_ENDPOINT:
+                qs = parse_qs(parsed.query, keep_blank_values=False)
+                def _q(key: str) -> str | None:
+                    vals = qs.get(key)
+                    return vals[0].strip() if vals and vals[0].strip() else None
+                try:
+                    filtered = list_active_annotations(
+                        self.server.data_dir,
+                        experiment_id=_q("experiment_id"),
+                        task_id=_q("task_id"),
+                        category=_q("category"),
+                        target_kind=_q("target_kind"),
+                    )
+                    summary = summarize_annotations(list_active_annotations(self.server.data_dir))
+                except OSError as exc:
+                    self._send_error_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        f"Failed to read annotations: {type(exc).__name__}",
+                        head_only=head_only,
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"annotations": filtered, "summary": summary},
+                    head_only=head_only,
+                )
+                return
+
+            if raw_path == ANNOTATIONS_EXPORT_ENDPOINT:
+                try:
+                    content = export_annotations_jsonl(self.server.data_dir, active_only=True)
+                except OSError as exc:
+                    self._send_error_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        f"Failed to export annotations: {type(exc).__name__}",
+                        head_only=head_only,
+                    )
+                    return
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    content.encode("utf-8"),
+                    "application/x-ndjson; charset=utf-8",
+                    head_only=head_only,
+                    extra_headers={"Content-Disposition": 'attachment; filename="annotations.jsonl"'},
+                )
                 return
 
             if raw_path == "/api/experiments":

@@ -1271,6 +1271,18 @@
     importTaskId: "",
     importAgentVersion: "",
     importTrialIndex: 0,
+    annotations: [],
+    annotationsSummary: null,
+    annotationsLoading: false,
+    annotationsError: null,
+    annotationFilterCategory: "all",
+    annotationFilterKind: "all",
+    annotationFilterQuery: "",
+    annotationOnlyUnresolved: false,
+    annotationDraftFirstBad: null,
+    annotationInlineOpen: false,
+    annotationSaveStatus: null,
+    annotationSaving: false,
   };
 
   function readHashState() {
@@ -1279,7 +1291,7 @@
     const params = new URLSearchParams(raw);
     const out = {};
     const view = params.get("view");
-    if (view === "compare" || view === "trace" || view === "import") out.view = view;
+    if (view === "compare" || view === "trace" || view === "import" || view === "errors") out.view = view;
     if (params.get("exp")) out.exp = params.get("exp");
     if (params.get("trace")) out.trace = params.get("trace");
     if (params.get("task")) out.task = params.get("task");
@@ -1797,23 +1809,32 @@
   }
 
   function syncWorkspaceRoute() {
-    const view = state.view === "import" ? "import" : state.view === "trace" || state.standaloneTrace ? "trace" : "compare";
+    const view =
+      state.view === "import"
+        ? "import"
+        : state.view === "errors"
+          ? "errors"
+          : state.view === "trace" || state.standaloneTrace
+            ? "trace"
+            : "compare";
     const route = document.getElementById("route-view");
     if (route) route.dataset.view = view;
 
     const cmpHost = document.getElementById("compare-workspace");
     const traceHost = document.getElementById("trace-workspace");
     const importHost = document.getElementById("import-workspace");
+    const errorsHost = document.getElementById("errors-workspace");
     if (cmpHost) cmpHost.hidden = view !== "compare";
     if (traceHost) traceHost.hidden = view !== "trace";
     if (importHost) importHost.hidden = view !== "import";
+    if (errorsHost) errorsHost.hidden = view !== "errors";
 
     const expSec = document.getElementById("exp-dir-section");
     const taskSec = document.getElementById("task-dir-section");
     const traceSec = document.getElementById("trace-dir-section");
     if (expSec) expSec.hidden = view !== "compare";
     if (taskSec) taskSec.hidden = view !== "compare" || !state.bundle || !state.tasksIndex.length;
-    if (traceSec) traceSec.hidden = view === "compare";
+    if (traceSec) traceSec.hidden = view === "compare" || view === "errors";
 
     const tabs = document.querySelectorAll("[data-workspace-link]");
     for (let i = 0; i < tabs.length; i++) {
@@ -1831,6 +1852,11 @@
     if (!ctxEl) return;
     if (state.view === "import") {
       ctxEl.textContent = state.importFile ? "import · " + state.importFile.name : "import · Codex Session";
+      return;
+    }
+    if (state.view === "errors") {
+      const cnt = state.annotations.length;
+      ctxEl.textContent = "errors · " + cnt + " 条标注";
       return;
     }
     if (state.view === "trace" || state.standaloneTrace) {
@@ -2526,8 +2552,643 @@
     ]);
   }
 
+  const EA_PRESET_CATEGORIES = [
+    "unit_mismatch",
+    "tool_routing",
+    "tool_args",
+    "context_missing",
+    "loop_or_cost",
+    "infra_noise",
+    "prompt_instruction",
+    "policy_violation",
+    "other",
+  ];
+
+  const EA_SEVERITY_LABEL = { high: "高", medium: "中", low: "低" };
+
+  function findAnnotationByTargetKey(targetKey) {
+    for (let i = 0; i < state.annotations.length; i++) {
+      if (state.annotations[i] && state.annotations[i].target_key === targetKey) {
+        return state.annotations[i];
+      }
+    }
+    return null;
+  }
+
+  async function loadAnnotations() {
+    state.annotationsLoading = true;
+    state.annotationsError = null;
+    try {
+      const resp = await fetch("./api/annotations", { cache: "no-store" });
+      const data = await resp.json().catch(function () { return {}; });
+      if (!resp.ok) {
+        throw new Error((data && data.error) || "HTTP " + resp.status);
+      }
+      state.annotations = Array.isArray(data.annotations) ? data.annotations : [];
+      state.annotationsSummary = data.summary || null;
+    } catch (err) {
+      state.annotationsError = err && err.message ? err.message : String(err);
+    } finally {
+      state.annotationsLoading = false;
+      renderTopbarContext();
+      if (state.view === "errors" || state.bundle || state.standaloneTrace) {
+        renderBody();
+      }
+    }
+  }
+
+  async function saveAnnotation(payload) {
+    const targetKey =
+      payload.target_kind === "experiment_run"
+        ? "exp:" + (payload.experiment_id || "") + ":" + (payload.trace_id || "")
+        : "trace:" + (payload.trace_path || "");
+    state.annotationSaving = true;
+    state.annotationSaveStatus = null;
+    try {
+      const resp = await fetch("./api/annotations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json().catch(function () { return {}; });
+      if (!resp.ok) {
+        throw new Error((data && data.error) || "HTTP " + resp.status);
+      }
+      const saved = data.annotation;
+      if (saved && saved.target_key) {
+        state.annotations = state.annotations.filter(function (a) { return a.target_key !== saved.target_key; });
+        state.annotations.unshift(saved);
+        if (state.annotationDraftFirstBad && state.annotationDraftFirstBad.targetKey === saved.target_key) {
+          state.annotationDraftFirstBad = null;
+        }
+      }
+      if (data.summary) state.annotationsSummary = data.summary;
+      state.annotationSaveStatus = {
+        targetKey: (saved && saved.target_key) || targetKey,
+        text: data.created ? "已新增标注（rev " + saved.revision + "）" : "已更新标注（rev " + saved.revision + "）",
+        isError: false,
+      };
+      renderTopbarContext();
+      renderBody();
+      return saved;
+    } catch (err) {
+      state.annotationSaveStatus = {
+        targetKey: targetKey,
+        text: "保存失败：" + (err && err.message ? err.message : String(err)),
+        isError: true,
+      };
+      renderBody();
+      return null;
+    } finally {
+      state.annotationSaving = false;
+    }
+  }
+
+  async function removeAnnotation(targetKey) {
+    state.annotationSaving = true;
+    state.annotationSaveStatus = null;
+    try {
+      const resp = await fetch("./api/annotations/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_key: targetKey }),
+      });
+      const data = await resp.json().catch(function () { return {}; });
+      if (!resp.ok) {
+        throw new Error((data && data.error) || "HTTP " + resp.status);
+      }
+      state.annotations = state.annotations.filter(function (a) { return a.target_key !== targetKey; });
+      if (state.annotationDraftFirstBad && state.annotationDraftFirstBad.targetKey === targetKey) {
+        state.annotationDraftFirstBad = null;
+      }
+      if (data.summary) state.annotationsSummary = data.summary;
+      state.annotationSaveStatus = {
+        targetKey: targetKey,
+        text: "已删除标注（已写入删除修订）",
+        isError: false,
+      };
+      renderTopbarContext();
+      renderBody();
+      return true;
+    } catch (err) {
+      state.annotationSaveStatus = {
+        targetKey: targetKey,
+        text: "删除失败：" + (err && err.message ? err.message : String(err)),
+        isError: true,
+      };
+      renderBody();
+      return false;
+    } finally {
+      state.annotationSaving = false;
+    }
+  }
+
+  function renderAnnotationForm(opts) {
+    const targetKey = opts.targetKey;
+    const existing = findAnnotationByTargetKey(targetKey);
+    const draft = state.annotationDraftFirstBad && state.annotationDraftFirstBad.targetKey === targetKey
+      ? state.annotationDraftFirstBad
+      : null;
+
+    const listId = "ea-cat-presets-" + targetKey.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40);
+    const datalist = el("datalist", { id: listId }, EA_PRESET_CATEGORIES.map(function (c) {
+      return el("option", { attrs: { value: c } });
+    }));
+
+    const catInput = el("input", {
+      type: "text",
+      className: "ea-input",
+      attrs: { list: listId, placeholder: "如 unit_mismatch 或自定义", maxlength: "64" },
+    });
+    catInput.value = existing ? (existing.category || "") : "other";
+
+    const sevSelect = el("select", { className: "ea-select" }, [
+      el("option", { attrs: { value: "high" }, text: "高 (high)" }),
+      el("option", { attrs: { value: "medium" }, text: "中 (medium)" }),
+      el("option", { attrs: { value: "low" }, text: "低 (low)" }),
+    ]);
+    sevSelect.value = existing && existing.severity ? existing.severity : "medium";
+
+    const eventInput = el("input", {
+      type: "text",
+      className: "ea-input mono",
+      attrs: { placeholder: "可选，点选或填写首错事件 ID", maxlength: "256" },
+    });
+    eventInput.value = draft
+      ? (draft.eventId || "")
+      : (existing && existing.first_bad_event_id ? existing.first_bad_event_id : "");
+
+    const noteInput = el("textarea", {
+      className: "ea-textarea",
+      attrs: { placeholder: "Open Coding 备注：具体哪里出错（如：把 12000 cents 写成 12000 CNY）", maxlength: "2000" },
+    });
+    noteInput.value = existing && existing.open_code ? existing.open_code : "";
+
+    const resolvedCheck = el("input", { type: "checkbox" });
+    resolvedCheck.checked = Boolean(existing && existing.resolved);
+
+    const card = el("div", { className: "ea-card" }, [
+      el("div", { className: "cmp-diag-head" }, [
+        el("div", { className: "ea-ann-badges" }, [
+          el("strong", { text: opts.title || "Open Coding 标注" }),
+          existing
+            ? el("span", { className: "stx-status-pill stx-status-ok", text: "已标注 · rev " + existing.revision })
+            : el("span", { className: "stx-status-pill stx-status-neutral", text: "未标注" }),
+          existing && existing.resolved
+            ? el("span", { className: "stx-status-pill stx-status-ok", text: "已修复" })
+            : null,
+        ]),
+        el("button", {
+          type: "button",
+          className: "stx-link-btn",
+          text: "查看错误分析汇总 →",
+          on: { click: function () { switchWorkspace("errors"); } },
+        }),
+      ]),
+      datalist,
+      el("div", { className: "ea-form-grid" }, [
+        el("div", { className: "ea-field" }, [el("label", { text: "失败类别（支持自定义）" }), catInput]),
+        el("div", { className: "ea-field" }, [el("label", { text: "严重级别" }), sevSelect]),
+        el("div", { className: "ea-field" }, [el("label", { text: "首错事件 ID" }), eventInput]),
+      ]),
+      el("div", { className: "ea-field" }, [el("label", { text: "Open Coding 备注" }), noteInput]),
+    ]);
+
+    if (Array.isArray(opts.quickEvents) && opts.quickEvents.length > 0) {
+      const quickSelect = el("select", { className: "ea-select" }, [
+        el("option", { attrs: { value: "" }, text: "快速选择首错事件…" }),
+      ]);
+      for (let i = 0; i < opts.quickEvents.length; i++) {
+        const qe = opts.quickEvents[i];
+        quickSelect.appendChild(
+          el("option", {
+            attrs: { value: qe.event_id || "" },
+            text: "#" + qe.seq + " · " + qe.type + " (" + qe.event_id + ")",
+          })
+        );
+      }
+      quickSelect.addEventListener("change", function () {
+        if (quickSelect.value) eventInput.value = quickSelect.value;
+      });
+      card.appendChild(el("div", { className: "ea-field" }, [quickSelect]));
+    }
+
+    const saveStatus =
+      state.annotationSaveStatus && state.annotationSaveStatus.targetKey === targetKey
+        ? state.annotationSaveStatus
+        : null;
+    const actions = el("div", { className: "ea-form-actions" }, [
+      el("div", { className: "ea-actions-left" }, [
+        el("label", { className: "ea-check" }, [resolvedCheck, el("span", { text: "标记已在后续版本修复" })]),
+        saveStatus && saveStatus.text
+          ? el("span", {
+              className: saveStatus.isError ? "ink-bad" : "ink-ok",
+              text: saveStatus.text,
+            })
+          : null,
+      ]),
+      el("div", { className: "ea-actions-right" }, [
+        existing
+          ? el("button", {
+              type: "button",
+              className: "stx-btn stx-btn-xs",
+              text: "删除标注",
+              on: {
+                click: function () {
+                  removeAnnotation(targetKey);
+                },
+              },
+            })
+          : null,
+        el("button", {
+          type: "button",
+          className: "stx-btn stx-btn-xs stx-btn-primary",
+          text: state.annotationSaving ? "保存中…" : (existing ? "更新标注" : "保存标注"),
+          on: {
+            click: function () {
+              const evId = eventInput.value.trim() || null;
+              let evSeq = draft && draft.eventId === evId ? draft.seq : (existing && existing.first_bad_event_id === evId ? existing.first_bad_event_seq : null);
+              let evType = draft && draft.eventId === evId ? draft.type : (existing && existing.first_bad_event_id === evId ? existing.first_bad_event_type : null);
+              if (evId && Array.isArray(opts.quickEvents)) {
+                for (let i = 0; i < opts.quickEvents.length; i++) {
+                  if (opts.quickEvents[i].event_id === evId) {
+                    evSeq = opts.quickEvents[i].seq;
+                    evType = opts.quickEvents[i].type;
+                    break;
+                  }
+                }
+              }
+              saveAnnotation({
+                target_kind: opts.targetKind,
+                experiment_id: opts.experimentId || null,
+                task_id: opts.taskId || null,
+                trace_id: opts.traceId || null,
+                trace_path: opts.tracePath || null,
+                agent_version: opts.agentVersion || null,
+                first_bad_event_id: evId,
+                first_bad_event_seq: typeof evSeq === "number" ? evSeq : null,
+                first_bad_event_type: evType || null,
+                category: catInput.value.trim(),
+                open_code: noteInput.value.trim(),
+                severity: sevSelect.value,
+                resolved: resolvedCheck.checked,
+              });
+            },
+          },
+        }),
+      ]),
+    ]);
+    card.appendChild(actions);
+    return card;
+  }
+
+  function renderSubprojectBDiagnostics(b, task, trial) {
+    const summary = b.diagnostics_summary || null;
+    const mc = task ? task.metricsComparison : null;
+    const fbd = trial && trial.diff ? trial.diff.first_behavioral_divergence : null;
+    const fd = trial && trial.diff ? trial.diff.first_divergence : null;
+    const invs = trial && Array.isArray(trial.invariants) ? trial.invariants : [];
+    const spikes = trial && Array.isArray(trial.spike_alerts) ? trial.spike_alerts : [];
+    const allChecks = invs.concat(spikes);
+
+    const card = el("div", { className: "cmp-diag-card", attrs: { "aria-label": "过程诊断与小样本统计" } }, [
+      el("div", { className: "cmp-diag-head" }, [
+        el("h3", { className: "sub-heading", text: "行为分叉、不变量与小样本诊断" }),
+        summary
+          ? el("div", { className: "cmp-diag-pills" }, [
+              el("span", { className: "stx-status-pill " + (summary.repeat_loop_count > 0 ? "stx-status-warn" : "stx-status-neutral"), text: "循环 " + summary.repeat_loop_count }),
+              el("span", { className: "stx-status-pill " + (summary.step_spike_count > 0 ? "stx-status-warn" : "stx-status-neutral"), text: "步数突增 " + summary.step_spike_count }),
+              el("span", { className: "stx-status-pill " + (summary.usage_spike_count > 0 ? "stx-status-warn" : "stx-status-neutral"), text: "用量突增 " + summary.usage_spike_count }),
+              el("span", { className: "stx-status-pill " + (summary.invariant_blocking_failure_count > 0 ? "stx-status-bad" : (summary.invariant_warning_count > 0 ? "stx-status-warn" : "stx-status-ok")), text: "阻断 " + summary.invariant_blocking_failure_count + " / 告警 " + summary.invariant_warning_count }),
+            ])
+          : null,
+      ]),
+    ]);
+
+    if (mc) {
+      const warnParts = [];
+      if (mc.baseline && mc.baseline.sample_size_warning) warnParts.push("基线: " + mc.baseline.sample_size_warning);
+      if (mc.candidate && mc.candidate.sample_size_warning) warnParts.push("候选: " + mc.candidate.sample_size_warning);
+      if (warnParts.length) {
+        card.appendChild(
+          el("div", { className: "note-strip is-warn" }, [
+            el("strong", { text: "小样本不确定性提示 " }),
+            warnParts.join(" · "),
+          ])
+        );
+      }
+    }
+
+    if (fbd || fd) {
+      card.appendChild(
+        el("div", { className: "muted-note" }, [
+          el("strong", { text: "首个行为分歧：" }),
+          fbd ? fbd.summary : "无非锚点事件差异（仅锚点或配置变更）",
+        ])
+      );
+    }
+
+    if (allChecks.length) {
+      const grid = el("div", { className: "cmp-diag-list" });
+      for (let i = 0; i < allChecks.length; i++) {
+        const chk = allChecks[i];
+        const cls = chk.passed ? "" : (chk.blocking ? " is-err" : " is-warn");
+        const pillCls = chk.passed ? "stx-status-ok" : (chk.blocking ? "stx-status-bad" : "stx-status-warn");
+        const pillText = chk.passed ? "通过" : (chk.blocking ? "阻断" : "告警");
+        grid.appendChild(
+          el("div", { className: "cmp-diag-item" + cls }, [
+            el("div", { className: "cmp-diag-item-head" }, [
+              el("span", { className: "mono", text: chk.name }),
+              el("span", { className: "stx-status-pill " + pillCls, text: pillText }),
+            ]),
+            el("div", { className: "muted-note", text: chk.message || "" }),
+          ])
+        );
+      }
+      card.appendChild(grid);
+    }
+
+    return card;
+  }
+
+  function renderErrorsWorkspace() {
+    const summary = state.annotationsSummary || {
+      total_count: 0,
+      unresolved_count: 0,
+      resolved_count: 0,
+      category_count: 0,
+      categories: [],
+      by_target_kind: { experiment_run: 0, standalone_trace: 0 },
+    };
+
+    const host = el("div", { className: "ea-root" }, [
+      el("div", { className: "ea-header" }, [
+        el("div", {}, [
+          el("span", { className: "stx-kicker", text: "ERROR ANALYSIS" }),
+          el("h1", { className: "cmp-title", text: "错误分析与失败分类汇总" }),
+          el("p", { className: "cmp-meta mono", text: "数据源：<data-dir>/annotations.jsonl（追加式脱敏日志，同时聚合实验运行与独立非 MCP Trace）" }),
+        ]),
+        el("div", { className: "ea-actions-right" }, [
+          el("button", {
+            type: "button",
+            className: "stx-btn",
+            text: state.annotationsLoading ? "刷新中…" : "刷新标注",
+            on: { click: function () { loadAnnotations(); } },
+          }),
+          el("a", {
+            className: "stx-btn",
+            href: "./api/annotations/export",
+            text: "导出 JSONL",
+            attrs: { download: "annotations.jsonl" },
+          }),
+        ]),
+      ]),
+    ]);
+
+    if (state.annotationsError) {
+      host.appendChild(el("div", { className: "note-strip is-bad", text: "读取标注失败：" + state.annotationsError }));
+    }
+
+    host.appendChild(el("div", { className: "ea-kpi-grid" }, [
+      el("div", { className: "cmp-kpi-card" }, [
+        el("span", { className: "cmp-kpi-label", text: "已标注总数" }),
+        el("span", { className: "cmp-kpi-value", text: String(summary.total_count || 0) }),
+        el("span", { className: "cmp-kpi-sub", text: "已修复 " + (summary.resolved_count || 0) }),
+      ]),
+      el("div", { className: "cmp-kpi-card" }, [
+        el("span", { className: "cmp-kpi-label", text: "未修复" }),
+        el("span", { className: "cmp-kpi-value " + ((summary.unresolved_count || 0) > 0 ? "ink-warn" : "ink-ok"), text: String(summary.unresolved_count || 0) }),
+        el("span", { className: "cmp-kpi-sub", text: "待跟进或回归验证" }),
+      ]),
+      el("div", { className: "cmp-kpi-card" }, [
+        el("span", { className: "cmp-kpi-label", text: "失败类别数" }),
+        el("span", { className: "cmp-kpi-value", text: String(summary.category_count || 0) }),
+        el("span", { className: "cmp-kpi-sub", text: "Axial Coding 聚类" }),
+      ]),
+      el("div", { className: "cmp-kpi-card" }, [
+        el("span", { className: "cmp-kpi-label", text: "来源构成" }),
+        el("span", { className: "cmp-kpi-value", text: (summary.by_target_kind.experiment_run || 0) + " / " + (summary.by_target_kind.standalone_trace || 0) }),
+        el("span", { className: "cmp-kpi-sub", text: "实验运行 / 独立 Trace" }),
+      ]),
+    ]));
+
+    // Axial Coding bar chart
+    const distCard = el("div", { className: "ea-card" }, [
+      el("div", { className: "cmp-diag-head" }, [
+        el("h2", { className: "sub-heading", text: "失败分类分布（点击类别筛选）" }),
+        state.annotationFilterCategory !== "all"
+          ? el("button", {
+              type: "button",
+              className: "stx-link-btn",
+              text: "清除类别筛选",
+              on: { click: function () { state.annotationFilterCategory = "all"; renderBody(); } },
+            })
+          : null,
+      ]),
+    ]);
+    const cats = Array.isArray(summary.categories) ? summary.categories : [];
+    if (!cats.length) {
+      distCard.appendChild(el("p", { className: "muted-note", text: "暂无标注数据。你可以在「实验对比」或「Trace Explorer」中对任意运行写下 Open Coding 备注并分类。" }));
+    } else {
+      const list = el("div", { className: "ea-dist-list" });
+      for (let i = 0; i < cats.length; i++) {
+        const c = cats[i];
+        const pct = Math.round((c.ratio || 0) * 100);
+        const active = state.annotationFilterCategory === c.category;
+        const fill = el("div", { className: "ea-dist-fill" });
+        fill.style.width = Math.max(4, pct) + "%";
+        list.appendChild(
+          el("button", {
+            type: "button",
+            className: "ea-dist-row" + (active ? " is-active" : ""),
+            on: {
+              click: function () {
+                state.annotationFilterCategory = active ? "all" : c.category;
+                renderBody();
+              },
+            },
+          }, [
+            el("span", { className: "mono", text: c.category }),
+            el("div", { className: "ea-dist-track" }, [fill]),
+            el("span", { className: "ea-dist-count mono", text: c.count + " (" + pct + "%)" }),
+          ])
+        );
+      }
+      distCard.appendChild(list);
+    }
+    host.appendChild(distCard);
+
+    // Filter bar
+    const kindSel = el("select", { className: "ea-select" }, [
+      el("option", { attrs: { value: "all" }, text: "全部来源" }),
+      el("option", { attrs: { value: "experiment_run" }, text: "实验运行" }),
+      el("option", { attrs: { value: "standalone_trace" }, text: "独立 Trace" }),
+    ]);
+    kindSel.value = state.annotationFilterKind;
+    kindSel.addEventListener("change", function () {
+      state.annotationFilterKind = kindSel.value;
+      renderBody();
+    });
+
+    const catSel = el("select", { className: "ea-select" }, [
+      el("option", { attrs: { value: "all" }, text: "全部类别" }),
+    ]);
+    for (let i = 0; i < cats.length; i++) {
+      catSel.appendChild(el("option", { attrs: { value: cats[i].category }, text: cats[i].category + " (" + cats[i].count + ")" }));
+    }
+    catSel.value = state.annotationFilterCategory;
+    catSel.addEventListener("change", function () {
+      state.annotationFilterCategory = catSel.value;
+      renderBody();
+    });
+
+    const listWrap = el("div", { className: "ea-ann-list" });
+    function fillFilteredList() {
+      clearNode(listWrap);
+      const q = state.annotationFilterQuery.trim().toLowerCase();
+      const filtered = state.annotations.filter(function (a) {
+        if (state.annotationFilterKind !== "all" && a.target_kind !== state.annotationFilterKind) return false;
+        if (state.annotationFilterCategory !== "all" && a.category !== state.annotationFilterCategory) return false;
+        if (state.annotationOnlyUnresolved && a.resolved) return false;
+        if (q) {
+          const hay = [a.open_code, a.category, a.task_id, a.trace_id, a.experiment_id, a.trace_path, a.first_bad_event_id].join(" ").toLowerCase();
+          if (hay.indexOf(q) === -1) return false;
+        }
+        return true;
+      });
+
+      if (!filtered.length) {
+        listWrap.appendChild(el("p", { className: "muted-note", text: state.annotations.length ? "当前筛选条件下无匹配标注。" : "还没有任何错误分析标注。" }));
+        return;
+      }
+      for (let i = 0; i < filtered.length; i++) {
+        const a = filtered[i];
+        const sevCls = a.severity === "high" ? "stx-status-bad" : (a.severity === "low" ? "stx-status-neutral" : "stx-status-warn");
+        const jumpBtn = el("button", {
+          type: "button",
+          className: "stx-btn stx-btn-xs",
+          text: a.target_kind === "experiment_run" ? "打开实验" : "打开 Trace",
+          on: {
+            click: function () {
+              if (a.target_kind === "experiment_run" && a.experiment_id) {
+                state.view = "compare";
+                loadExperimentBundle(a.experiment_id, {
+                  preferredTask: a.task_id || undefined,
+                  preferredEv: a.first_bad_event_id || undefined,
+                });
+              } else if (a.trace_path) {
+                state.view = "trace";
+                loadStandaloneTrace(a.trace_path, a.first_bad_event_id || undefined);
+              }
+            },
+          },
+        });
+        const toggleResolvedBtn = el("button", {
+          type: "button",
+          className: "stx-btn stx-btn-xs",
+          text: a.resolved ? "标为未修复" : "标为已修复",
+          on: {
+            click: function () {
+              saveAnnotation({
+                target_kind: a.target_kind,
+                experiment_id: a.experiment_id || null,
+                task_id: a.task_id || null,
+                trace_id: a.trace_id || null,
+                trace_path: a.trace_path || null,
+                agent_version: a.agent_version || null,
+                first_bad_event_id: a.first_bad_event_id || null,
+                first_bad_event_seq: typeof a.first_bad_event_seq === "number" ? a.first_bad_event_seq : null,
+                first_bad_event_type: a.first_bad_event_type || null,
+                category: a.category,
+                open_code: a.open_code,
+                severity: a.severity || "medium",
+                resolved: !a.resolved,
+              });
+            },
+          },
+        });
+        listWrap.appendChild(
+          el("article", { className: "ea-ann-item" + (a.resolved ? " is-resolved" : "") }, [
+            el("div", { className: "ea-ann-top" }, [
+              el("div", { className: "ea-ann-badges" }, [
+                el("span", { className: "stx-status-pill stx-status-neutral mono", text: a.category }),
+                el("span", { className: "stx-status-pill " + sevCls, text: "级别 " + (EA_SEVERITY_LABEL[a.severity] || a.severity || "中") }),
+                el("span", { className: "stx-status-pill " + (a.resolved ? "stx-status-ok" : "stx-status-neutral"), text: a.resolved ? "已修复" : "未修复" }),
+                el("span", { className: "muted-note mono", text: a.target_kind === "experiment_run" ? "实验运行" : "独立 Trace" }),
+              ]),
+              el("div", { className: "ea-actions-right" }, [
+                jumpBtn,
+                toggleResolvedBtn,
+                el("button", {
+                  type: "button",
+                  className: "stx-btn stx-btn-xs",
+                  text: "删除",
+                  on: { click: function () { removeAnnotation(a.target_key); } },
+                }),
+              ]),
+            ]),
+            el("p", { className: "ea-ann-code", text: a.open_code || "" }),
+            el("div", { className: "ea-ann-meta mono" }, [
+              a.experiment_id ? el("span", { text: "exp=" + a.experiment_id }) : null,
+              a.task_id ? el("span", { text: "task=" + a.task_id }) : null,
+              a.trace_id ? el("span", { text: "trace=" + a.trace_id }) : null,
+              a.trace_path ? el("span", { text: "path=" + a.trace_path }) : null,
+              a.first_bad_event_id ? el("span", { text: "首错=" + a.first_bad_event_id + (a.first_bad_event_type ? " (" + a.first_bad_event_type + ")" : "") }) : null,
+              a.updated_at ? el("span", { text: a.updated_at }) : null,
+            ]),
+          ])
+        );
+      }
+    }
+
+    const searchInput = el("input", {
+      type: "search",
+      className: "ea-input",
+      attrs: { placeholder: "搜索备注 / task_id / trace_id…" },
+    });
+    searchInput.value = state.annotationFilterQuery;
+    searchInput.addEventListener("input", function () {
+      state.annotationFilterQuery = searchInput.value;
+      fillFilteredList();
+    });
+
+    const unresolvedCheck = el("input", { type: "checkbox" });
+    unresolvedCheck.checked = state.annotationOnlyUnresolved;
+    unresolvedCheck.addEventListener("change", function () {
+      state.annotationOnlyUnresolved = unresolvedCheck.checked;
+      fillFilteredList();
+    });
+
+    host.appendChild(el("div", { className: "ea-filter-bar" }, [
+      kindSel,
+      catSel,
+      searchInput,
+      el("label", { className: "ea-check" }, [unresolvedCheck, el("span", { text: "仅看未修复" })]),
+    ]));
+
+    fillFilteredList();
+    host.appendChild(listWrap);
+    return host;
+  }
+
   function renderBody() {
-    const view = state.view === "import" ? "import" : state.view === "trace" || state.standaloneTrace ? "trace" : "compare";
+    const view =
+      state.view === "import"
+        ? "import"
+        : state.view === "errors"
+          ? "errors"
+          : state.view === "trace" || state.standaloneTrace
+            ? "trace"
+            : "compare";
+
+    if (view === "errors") {
+      const errorsHost = document.getElementById("errors-workspace");
+      if (errorsHost) {
+        clearNode(errorsHost);
+        errorsHost.appendChild(renderErrorsWorkspace());
+      }
+      return;
+    }
 
     if (view === "import") {
       const importHost = document.getElementById("import-workspace");
@@ -3520,6 +4181,34 @@
       shell.appendChild(renderStandaloneMetaDrawer(trace));
     }
 
+    if (state.selectedTracePath) {
+      const standaloneKey = "trace:" + state.selectedTracePath;
+      const existingAnn = findAnnotationByTargetKey(standaloneKey);
+      const inlineDetails = el("details", {
+        className: "ea-inline-details",
+        attrs: state.annotationInlineOpen ? { open: "open" } : {},
+      }, [
+        el("summary", { className: "ea-inline-summary" }, [
+          el("span", { text: existingAnn ? "Open Coding 标注（已标：" + existingAnn.category + "）" : "Open Coding 标注（点击展开，可写入错误分析汇总）" }),
+          existingAnn ? el("span", { className: "stx-status-pill stx-status-ok", text: "rev " + existingAnn.revision }) : null,
+        ]),
+        renderAnnotationForm({
+          title: "标注独立 Trace",
+          targetKind: "standalone_trace",
+          targetKey: standaloneKey,
+          taskId: trace.task_id || null,
+          traceId: trace.trace_id || null,
+          tracePath: state.selectedTracePath,
+          agentVersion: trace.agent_version || null,
+          quickEvents: Array.isArray(trace.events) ? trace.events.slice(0, 80) : [],
+        }),
+      ]);
+      inlineDetails.addEventListener("toggle", function () {
+        state.annotationInlineOpen = inlineDetails.open;
+      });
+      shell.appendChild(inlineDetails);
+    }
+
     const leftSwitcher = el("div", { className: "stx-left-switcher", attrs: { role: "tablist", "aria-label": "切换事件流与事件树" } }, [
       el("button", {
         type: "button",
@@ -4405,6 +5094,25 @@
           },
         },
       }),
+      state.selectedTracePath
+        ? el("button", {
+            type: "button",
+            className: "stx-btn stx-btn-xs",
+            text: "设为首错事件",
+            on: {
+              click: function () {
+                state.annotationDraftFirstBad = {
+                  targetKey: "trace:" + state.selectedTracePath,
+                  eventId: ev.event_id || entry.key,
+                  seq: typeof ev.seq === "number" ? ev.seq : null,
+                  type: ev.type || null,
+                };
+                state.annotationInlineOpen = true;
+                renderBody();
+              },
+            },
+          })
+        : null,
       ev.timestamp
         ? el("span", { className: "stx-detail-ts", text: formatCompactClock(ev.timestamp), title: formatUtc(ev.timestamp) })
         : null,
@@ -5002,11 +5710,15 @@
       const cStr = mc.candidate ? (mc.candidate.pass_pow_k ? "✓" : "✗") + " " + mc.candidate.pass_count + "/" + mc.candidate.k : "缺失";
       passKVal = bStr + " → " + cStr;
       passKSub = "当前任务 " + (task ? task.task_id : "");
+      if (mc.candidate && Array.isArray(mc.candidate.wilson_ci_95) && mc.candidate.wilson_ci_95.length === 2) {
+        passKSub += " · CI [" + mc.candidate.wilson_ci_95[0].toFixed(2) + ", " + mc.candidate.wilson_ci_95[1].toFixed(2) + "]";
+      }
     }
 
     let divVal = "无分歧";
     let divCls = "ink-ok";
     let divSub = "当前试验序列一致";
+    const fbd = trial && trial.diff ? trial.diff.first_behavioral_divergence : null;
     if (!trial || !trial.baseline || !trial.candidate) {
       divVal = "未配对";
       divCls = "ink-warn";
@@ -5017,6 +5729,10 @@
       divSub = fd.kind === "final_state"
         ? "仅终态差异"
         : "B[" + (fd.baseline_index !== null && fd.baseline_index !== undefined ? fd.baseline_index : "—") + "] / C[" + (fd.candidate_index !== null && fd.candidate_index !== undefined ? fd.candidate_index : "—") + "]";
+      if (fbd && fbd.event_diff && (fbd.baseline_index !== fd.baseline_index || fbd.candidate_index !== fd.candidate_index)) {
+        const bEv = fbd.event_diff.baseline_event || fbd.event_diff.candidate_event || {};
+        divSub += " · 行为 B[" + (fbd.baseline_index !== null && fbd.baseline_index !== undefined ? fbd.baseline_index : "—") + "] " + (bEv.type || fbd.kind);
+      }
     }
 
     const attrVal = attr ? (CATEGORY_LABEL[attr.category] || attr.category || "unknown") : "无归因";
@@ -5259,6 +5975,22 @@
     }
 
     layer.appendChild(renderCompareKpiStrip(b, comp, task, trial));
+    layer.appendChild(renderSubprojectBDiagnostics(b, task, trial));
+    const annTrace = trial ? (trial.candidate || trial.baseline) : null;
+    if (annTrace && b.id && annTrace.trace_id) {
+      layer.appendChild(
+        renderAnnotationForm({
+          title: "标注当前试验（" + annTrace.task_id + " / t" + annTrace.trial_index + "）",
+          targetKind: "experiment_run",
+          targetKey: "exp:" + b.id + ":" + annTrace.trace_id,
+          experimentId: b.id,
+          taskId: annTrace.task_id || null,
+          traceId: annTrace.trace_id,
+          agentVersion: annTrace.agent_version || null,
+          quickEvents: Array.isArray(annTrace.events) ? annTrace.events.slice(0, 80) : [],
+        })
+      );
+    }
     layer.appendChild(renderVerdictCard(b));
     layer.appendChild(renderMetricsSection(b));
     layer.appendChild(renderOverviewSection(b));
@@ -7644,8 +8376,21 @@
    * -------------------------------------------------------------------------- */
 
   function switchWorkspace(nextView) {
-    const view = nextView === "import" ? "import" : nextView === "trace" ? "trace" : "compare";
+    const view =
+      nextView === "import"
+        ? "import"
+        : nextView === "errors"
+          ? "errors"
+          : nextView === "trace"
+            ? "trace"
+            : "compare";
     state.view = view;
+    if (view === "errors") {
+      syncHash();
+      renderAll();
+      loadAnnotations();
+      return;
+    }
     if (view === "import") {
       syncHash();
       renderAll();
@@ -7911,6 +8656,14 @@
 
     const h = readHashState();
     const nextView = h.view || (h.trace ? "trace" : "compare");
+    if (nextView === "errors") {
+      if (state.view !== "errors") {
+        state.view = "errors";
+        renderAll();
+        loadAnnotations();
+      }
+      return;
+    }
     if (nextView === "import") {
       if (state.view !== "import") {
         state.view = "import";
@@ -8009,6 +8762,7 @@
         preferredTrace: state.selectedTracePath,
       });
       loadTraces(state.selectedTracePath, state.selectedRowKey);
+      loadAnnotations();
     };
     if (railRefresh) railRefresh.addEventListener("click", refreshHandler);
     if (topRefresh) topRefresh.addEventListener("click", refreshHandler);
@@ -8038,6 +8792,7 @@
       preferredEv: initial.ev,
       preferredTrace: initial.trace,
     });
+    loadAnnotations();
     loadTraces(initial.trace, initial.ev);
   }
 
