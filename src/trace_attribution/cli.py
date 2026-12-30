@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .ablation import AblationError, VALID_RUNNERS, format_ablation_table
 from .agent_adapter import SUPPORTED_AGENT_SOURCES, load_agent_trace
 from .attributor import attribute_divergence
 from .diff_engine import diff_traces
@@ -376,6 +377,46 @@ def _default_fixtures_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "examples" / "fixtures"
 
 
+def _cmd_ablate(args: argparse.Namespace) -> int:
+    from .live_runner import DEFAULT_MAX_TOKENS, DEFAULT_TIMEOUT_SECONDS, run_ablation_experiment
+
+    task_ids = [part.strip() for part in args.tasks.split(",") if part.strip()] if args.tasks else None
+    enable_rows = (
+        [part.strip() for part in args.enable_dsh_rows.split(",") if part.strip()]
+        if args.enable_dsh_rows
+        else None
+    )
+    try:
+        summary = run_ablation_experiment(
+            output_dir=Path(args.output_dir),
+            tasks_file=args.tasks_file,
+            ablate_raw=list(args.ablate or []),
+            runner=args.runner,
+            cmd_template=args.cmd_template,
+            version_key=args.version,
+            task_ids=task_ids,
+            trials=args.trials,
+            model=args.model,
+            max_tokens=args.max_tokens if args.max_tokens is not None else DEFAULT_MAX_TOKENS,
+            timeout_seconds=args.timeout_seconds if args.timeout_seconds is not None else DEFAULT_TIMEOUT_SECONDS,
+            enable_dsh_rows=enable_rows,
+            dsh_exe=args.dsh_exe,
+            dsh_entry=args.dsh_entry,
+            dsh_cmd=args.dsh_cmd,
+            keep_sandbox=args.keep_sandbox,
+            title=args.title,
+        )
+    except (AblationError, FileNotFoundError, RuntimeError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(redact_value(summary), ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        print(format_ablation_table(summary))
+        print(f"\nsummary: {Path(args.output_dir) / 'ablation-summary.json'}")
+    return 0
+
+
 def _cmd_demo(args: argparse.Namespace) -> int:
     fixtures = _default_fixtures_dir()
     baseline = load_trace(fixtures / "refund_baseline_trace.json")
@@ -638,6 +679,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--timeout", type=float, default=30.0)
     p_up.add_argument("--json", action="store_true")
     p_up.set_defaults(func=_cmd_upload_langfuse)
+
+    p_abl = sub.add_parser(
+        "ablate",
+        help="Run leave-one-out ablation (full once + without-<slug> paired dirs + ablation-summary.json).",
+    )
+    p_abl.add_argument("--output-dir", required=True)
+    p_abl.add_argument("--tasks-file", default=None)
+    p_abl.add_argument("--ablate", action="append", required=True, help="Ablation spec (repeatable or CSV).")
+    p_abl.add_argument("--runner", choices=sorted(VALID_RUNNERS), default="dsh")
+    p_abl.add_argument("--cmd-template", default=None, help="Shell-free command template when --runner cmd.")
+    p_abl.add_argument("--version", choices=["baseline", "candidate"], default="candidate")
+    p_abl.add_argument("--tasks", default=None, help="Comma-separated task IDs subset.")
+    p_abl.add_argument("--trials", type=int, default=1)
+    p_abl.add_argument("--model", default=None)
+    p_abl.add_argument("--max-tokens", type=int, default=None)
+    p_abl.add_argument("--timeout-seconds", type=int, default=None)
+    p_abl.add_argument("--enable-dsh-rows", default=None)
+    p_abl.add_argument("--dsh-exe", default=None)
+    p_abl.add_argument("--dsh-entry", default=None)
+    p_abl.add_argument("--dsh-cmd", default=None)
+    p_abl.add_argument("--keep-sandbox", action="store_true")
+    p_abl.add_argument("--title", default=None)
+    p_abl.add_argument("--json", action="store_true")
+    p_abl.set_defaults(func=_cmd_ablate)
 
     p_demo = sub.add_parser("demo", help="Run the offline duplicate-refund rule-based attribution demo.")
     p_demo.add_argument("--output-dir", help="Persist the demo regression store to this directory.")

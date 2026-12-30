@@ -28,13 +28,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .ablation import (
+    AblationError,
+    AblationSpec,
+    VALID_RUNNERS,
+    build_ablation_summary,
+    parse_ablation_spec,
+    resolve_ablation_plan,
+    validate_extra_env_key,
+)
 from .io import redact_text, redact_value
+from .runner_cmd import build_cmd_env, parse_cmd_stdout, render_cmd_argv, run_cmd_subprocess
 from .schema import ChangeManifest, Event, Trace
 from .task_suite import (
     McpServerConfig,
     TaskSuiteError,
     extract_suite_meta,
     load_task_suite as _shared_load_task_suite,
+    resolve_ablation_components,
+    resolve_dsh_enable_rows,
     resolve_mcp_config,
     resolve_summarize_final_state,
     suite_grader_code_sha256 as _shared_suite_grader_code_sha256,
@@ -305,6 +317,7 @@ def build_dsh_env(
     electron_run_as_node: bool,
     parent_env: dict[str, str] | None = None,
     require_api_key: bool = True,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Construct a minimal isolated environment for a single DSH subprocess.
 
@@ -317,6 +330,10 @@ def build_dsh_env(
         val = source.get(key)
         if val is not None:
             env[key] = val
+
+    if extra_env:
+        for k, v in extra_env.items():
+            env[validate_extra_env_key(k)] = str(v)
 
     api_key = source.get("OPENROUTER_API_KEY")
     if api_key:
@@ -390,6 +407,9 @@ def build_cordis_patch_yaml(
     context_window: int = DEFAULT_CONTEXT_WINDOW,
     timeout_ms: int = 90000,
     python_exe: str | None = None,
+    disabled_rows: tuple[str, ...] | list[str] | None = None,
+    extra_mcp_env: dict[str, str] | None = None,
+    disable_tools: tuple[str, ...] | list[str] = (),
 ) -> str:
     """Render a minimal deterministic Cordis --patch overlay for one controlled run."""
     py = python_exe or sys.executable
@@ -431,13 +451,19 @@ def build_cordis_patch_yaml(
         f"    personaPrefix: {_yaml_scalar(persona_prefix)}",
         '    personaSuffix: ""',
     ]
-    for row_id in _DISABLED_DSH_ROWS:
+    effective_disabled = list(disabled_rows) if disabled_rows is not None else list(_DISABLED_DSH_ROWS)
+    for row_id in effective_disabled:
         lines.append(f"- id: {row_id}")
         lines.append("  disabled: true")
     if active_mcp is not None:
         mcp_args = active_mcp.resolved_args()
         args_yaml = "[" + ", ".join(_yaml_scalar(arg) for arg in mcp_args) + "]"
         env_map: dict[str, str] = dict(active_mcp.env)
+        if extra_mcp_env:
+            for env_k, env_v in extra_mcp_env.items():
+                env_map[validate_extra_env_key(env_k)] = str(env_v)
+        if disable_tools:
+            env_map["TRACE_ATTR_DISABLE_TOOLS"] = ",".join(disable_tools)
         if active_mcp.state_env and state_path is not None:
             env_map[active_mcp.state_env] = str(state_path.resolve())
         if active_mcp.audit_env and audit_log_path is not None:
@@ -2839,7 +2865,7 @@ def run_single_trial(
     *,
     experiment_id: str,
     output_dir: Path,
-    launch: DshLaunchSpec,
+    launch: DshLaunchSpec | None,
     harness_version: str,
     task: Any,
     version_key: str,
@@ -2851,20 +2877,46 @@ def run_single_trial(
     timeout_seconds: int,
     keep_sandbox: bool,
     suite: Any | None = None,
+    runner: str = "dsh",
+    cmd_template: str | None = None,
+    ablation_specs: list[AblationSpec] | tuple[AblationSpec, ...] = (),
+    enable_dsh_rows: list[str] | tuple[str, ...] = (),
+    allow_missing_section: bool = False,
 ) -> tuple[Trace, bool]:
-    """Execute one clean DSH trial, persist raw + evidence + normalized artifacts, return (Trace, is_infra_error)."""
+    """Execute one clean DSH or external-cmd trial, persist raw + evidence + normalized artifacts."""
+    if runner not in VALID_RUNNERS:
+        raise AblationError(f"Unsupported runner {runner!r}; expected one of {sorted(VALID_RUNNERS)}")
+    if runner == "cmd" and not cmd_template:
+        raise AblationError("--cmd-template is required when --runner cmd")
+    if runner == "dsh" and launch is None:
+        raise ValueError("DshLaunchSpec is required when runner='dsh'")
+
     trace_id = _allocate_trace_id(output_dir, task.id, version_key, trial_index)
     active_suite = suite if suite is not None else _load_task_suite()
     grader_prov = _task_grader_provenance(active_suite, task)
-    mcp_cfg = resolve_mcp_config(active_suite, check_script_exists=True)
+    base_mcp_cfg = resolve_mcp_config(active_suite, check_script_exists=(runner == "dsh"))
     summarize_state = resolve_summarize_final_state(active_suite)
+    merged_enable_rows = tuple(dict.fromkeys([*resolve_dsh_enable_rows(active_suite), *enable_dsh_rows]))
+    ablation_plan = resolve_ablation_plan(
+        ablation_specs,
+        runner=runner,
+        persona_prefix=persona_prefix,
+        task_texts={task.id: task.description},
+        base_mcp=base_mcp_cfg,
+        base_disabled_rows=_DISABLED_DSH_ROWS,
+        enabled_rows=merged_enable_rows,
+        allow_missing_section=allow_missing_section,
+    )
+    effective_prompt = ablation_plan.persona_prefix
+    effective_task_text = ablation_plan.task_texts[task.id]
+    mcp_cfg = ablation_plan.mcp_server
     sandbox_parent = output_dir / ".sandboxes" if keep_sandbox else None
     if sandbox_parent is not None:
         sandbox_parent.mkdir(parents=True, exist_ok=True)
         run_root = Path(tempfile.mkdtemp(prefix=f"{trace_id}-", dir=str(sandbox_parent)))
         cleanup_root = False
     else:
-        run_root = Path(tempfile.mkdtemp(prefix="dsh-live-run-"))
+        run_root = Path(tempfile.mkdtemp(prefix="dsh-live-run-" if runner == "dsh" else "cmd-live-run-"))
         cleanup_root = True
 
     is_infra_error = False
@@ -2875,6 +2927,8 @@ def run_single_trial(
         state_path = run_root / "sandbox_state.json"
         audit_path = run_root / "tool_audit.jsonl"
         patch_path = run_root / "cordis.patch.yml"
+        prompt_file = run_root / "prompt.txt"
+        task_file = run_root / "task.txt"
 
         for d in (dsh_home, workspace, sessions_dir):
             d.mkdir(parents=True, exist_ok=True)
@@ -2882,66 +2936,143 @@ def run_single_trial(
         initial_snapshot = task.load_snapshot()
         sanitized_snapshot = _sanitized_snapshot(initial_snapshot)
         snapshot_digest = _canonical_sha256(sanitized_snapshot)
-        prompt_digest = _canonical_sha256(persona_prefix)
-        task_input_digest = _canonical_sha256(task.description)
+        prompt_digest = _canonical_sha256(effective_prompt)
+        task_input_digest = _canonical_sha256(effective_task_text)
         _write_json_atomic(state_path, initial_snapshot, redact=False)
+        prompt_file.write_text(effective_prompt, encoding="utf-8", newline="\n")
+        task_file.write_text(effective_task_text, encoding="utf-8", newline="\n")
 
-        patch_text = build_cordis_patch_yaml(
-            persona_prefix=persona_prefix,
-            sessions_dir=sessions_dir,
-            mcp_server=mcp_cfg,
-            state_path=state_path,
-            audit_log_path=audit_path,
-            model=model,
-            max_tokens=max_tokens,
-            timeout_ms=min(max(timeout_seconds * 1000 - 5000, 15000), 120000),
-        )
-        patch_path.write_text(patch_text, encoding="utf-8", newline="\n")
+        cmd_adapter_format: str | None = None
+        cmd_adapter_meta: dict[str, Any] = {}
+        pre_parsed_events: list[Event] | None = None
 
-        env = build_dsh_env(
-            dsh_home=dsh_home,
-            electron_run_as_node=launch.electron_run_as_node,
-            require_api_key=True,
-        )
+        if runner == "dsh":
+            assert launch is not None
+            patch_text = build_cordis_patch_yaml(
+                persona_prefix=effective_prompt,
+                sessions_dir=sessions_dir,
+                mcp_server=mcp_cfg,
+                state_path=state_path,
+                audit_log_path=audit_path,
+                model=model,
+                max_tokens=max_tokens,
+                timeout_ms=min(max(timeout_seconds * 1000 - 5000, 15000), 120000),
+                disabled_rows=ablation_plan.disabled_rows,
+                extra_mcp_env=ablation_plan.extra_env,
+                disable_tools=ablation_plan.disable_tools,
+            )
+            patch_path.write_text(patch_text, encoding="utf-8", newline="\n")
 
-        cmd = [
-            *launch.command,
-            "--profile",
-            "headless",
-            "--patch",
-            str(patch_path),
-            "--json",
-            "-",
-        ]
+            env = build_dsh_env(
+                dsh_home=dsh_home,
+                electron_run_as_node=launch.electron_run_as_node,
+                require_api_key=True,
+                extra_env=ablation_plan.extra_env,
+            )
 
-        returncode, stdout_lines, stderr_lines, timed_out, duration_ms = _run_dsh_subprocess(
-            cmd,
-            cwd=workspace,
-            env=env,
-            stdin_text=task.description,
-            timeout_seconds=timeout_seconds,
-        )
+            cmd = [
+                *launch.command,
+                "--profile",
+                "headless",
+                "--patch",
+                str(patch_path),
+                "--json",
+                "-",
+            ]
 
-        headless_events = _parse_json_lines(stdout_lines)
-        session_file = find_session_jsonl(sessions_dir)
-        if session_file is not None:
-            session_records = _load_jsonl_records(session_file)
-            raw_source = "durable_session_jsonl"
-            raw_to_save = _sanitize_raw_events(session_records, drop_stream_attempts=True)
+            returncode, stdout_lines, stderr_lines, timed_out, duration_ms = _run_dsh_subprocess(
+                cmd,
+                cwd=workspace,
+                env=env,
+                stdin_text=effective_task_text,
+                timeout_seconds=timeout_seconds,
+            )
+
+            headless_events = _parse_json_lines(stdout_lines)
+            session_file = find_session_jsonl(sessions_dir)
+            if session_file is not None:
+                session_records = _load_jsonl_records(session_file)
+                raw_source = "durable_session_jsonl"
+                raw_to_save = _sanitize_raw_events(session_records, drop_stream_attempts=True)
+            else:
+                session_records = []
+                raw_source = "headless_json_stream"
+                raw_to_save = _sanitize_raw_events(headless_events, drop_stream_attempts=True)
+
+            session_id, final_response, outcome, error_msg = _extract_outcome_and_final(
+                headless_events,
+                session_records,
+                timed_out=timed_out,
+                returncode=returncode,
+                stderr_lines=stderr_lines,
+            )
         else:
-            session_records = []
-            raw_source = "headless_json_stream"
-            raw_to_save = _sanitize_raw_events(headless_events, drop_stream_attempts=True)
+            assert cmd_template is not None
+            substitutions = {
+                "prompt_file": str(prompt_file.resolve()),
+                "task_file": str(task_file.resolve()),
+                "workspace": str(workspace.resolve()),
+                "state_path": str(state_path.resolve()),
+                "audit_path": str(audit_path.resolve()),
+                "ablate": ",".join(ablation_plan.active_raw_list),
+                "task_id": task.id,
+                "version": version_key,
+                "trial_index": str(trial_index),
+                "trace_id": trace_id,
+            }
+            argv = render_cmd_argv(cmd_template, substitutions)
+            cmd_env = build_cmd_env(
+                task_id=task.id,
+                version_key=version_key,
+                agent_version=agent_version,
+                trial_index=trial_index,
+                trace_id=trace_id,
+                state_path=state_path,
+                audit_path=audit_path,
+                prompt_file=prompt_file,
+                task_file=task_file,
+                workspace_dir=workspace,
+                ablate_raw=ablation_plan.active_raw_list,
+                disable_mcp=ablation_plan.disable_mcp,
+                disable_tools=ablation_plan.disable_tools,
+                extra_env=ablation_plan.extra_env,
+            )
+            returncode, stdout_lines, stderr_lines, timed_out, duration_ms = run_cmd_subprocess(
+                argv,
+                cwd=workspace,
+                env=cmd_env,
+                stdin_text=effective_task_text,
+                timeout_seconds=timeout_seconds,
+            )
+            if timed_out:
+                outcome = "timeout"
+                error_msg = f"TIMEOUT: External command timed out after {timeout_seconds}s."
+            elif returncode != 0:
+                outcome = "error"
+                tail = redact_text(stderr_lines[-1]) if stderr_lines else ""
+                error_msg = f"EXIT_{returncode}: {tail}".strip(": ")
+            else:
+                outcome = "completed"
+                error_msg = None
+            (
+                pre_parsed_events,
+                raw_to_save,
+                session_id,
+                final_response,
+                cmd_adapter_format,
+                cmd_adapter_meta,
+            ) = parse_cmd_stdout(
+                stdout_lines,
+                trace_id=trace_id,
+                task_id=task.id,
+                agent_version=agent_version,
+                trial_index=trial_index,
+                outcome=outcome,
+                error_msg=error_msg,
+            )
+            raw_source = f"external_cmd_{cmd_adapter_format}"
 
-        session_id, final_response, outcome, error_msg = _extract_outcome_and_final(
-            headless_events,
-            session_records,
-            timed_out=timed_out,
-            returncode=returncode,
-            stderr_lines=stderr_lines,
-        )
-
-        # Save redacted raw actual DSH events (chain-of-thought stripped).
+        # Save redacted raw actual events (chain-of-thought stripped).
         raw_rel_path = f"raw/{trace_id}.jsonl"
         raw_path = output_dir / "raw" / f"{trace_id}.jsonl"
         _write_jsonl_atomic(raw_path, raw_to_save, redact=True)
@@ -2949,8 +3080,12 @@ def run_single_trial(
         final_state_full = json.loads(state_path.read_text(encoding="utf-8"))
         audit_exists = audit_path.is_file()
         if mcp_cfg is None:
-            audit_entries, audit_skipped_lines = [], 0
-            audit_source = "no_mcp_server"
+            if audit_exists and runner == "cmd":
+                audit_entries, audit_skipped_lines = _load_jsonl_records_with_errors(audit_path)
+                audit_source = "external_cmd_audit_log_partial" if audit_skipped_lines > 0 else "external_cmd_audit_log"
+            else:
+                audit_entries, audit_skipped_lines = [], 0
+                audit_source = "no_mcp_server"
         elif audit_exists:
             audit_entries, audit_skipped_lines = _load_jsonl_records_with_errors(audit_path)
             audit_source = (
@@ -2989,10 +3124,10 @@ def run_single_trial(
         evidence_path = output_dir / EVIDENCE_DIRNAME / f"{trace_id}.json"
         evidence_provenance: dict[str, Any] = {
             "kind": "independent_sandbox_evidence",
-            "harness": "deepseek-harness",
+            "harness": "deepseek-harness" if runner == "dsh" else "external-cmd",
             "harness_version": harness_version,
             "model": model,
-            "provider": DEFAULT_PROVIDER_LABEL,
+            "provider": DEFAULT_PROVIDER_LABEL if runner == "dsh" else "external",
             "grader_version": grader_prov["grader_version"],
             "grader_id": grader_prov["grader_id"],
             "grader_code_sha256": grader_prov["grader_code_sha256"],
@@ -3029,20 +3164,35 @@ def run_single_trial(
         }
         _write_json_atomic(evidence_path, evidence_payload, redact=True)
 
-        events = normalize_dsh_events(
-            raw_records=raw_to_save,
-            raw_source=raw_source,
-            persona_prefix=persona_prefix,
-            version_key=version_key,
-            agent_version=agent_version,
-            model=model,
-            user_input=task.description,
-            session_id=session_id,
-        )
+        if pre_parsed_events is not None:
+            events = pre_parsed_events
+        else:
+            events = normalize_dsh_events(
+                raw_records=raw_to_save,
+                raw_source=raw_source,
+                persona_prefix=effective_prompt,
+                version_key=version_key,
+                agent_version=agent_version,
+                model=model,
+                user_input=effective_task_text,
+                session_id=session_id,
+            )
         usage_summary = _sum_usages(events)
 
+        base_provenance = (
+            _build_provenance(harness_version, model)
+            if runner == "dsh"
+            else {
+                "kind": "external_cmd",
+                "harness": "external-cmd",
+                "harness_version": harness_version,
+                "model": model,
+                "provider": "external",
+                "environment_kind": "local_controlled_sandbox",
+            }
+        )
         provenance = {
-            **_build_provenance(harness_version, model),
+            **base_provenance,
             "raw_source": raw_source,
             "version_key": version_key,
             "grader_version": grader_prov["grader_version"],
@@ -3061,17 +3211,18 @@ def run_single_trial(
             "snapshot_state": sanitized_snapshot,
             "snapshot_digest": snapshot_digest,
             "model": model,
-            "provider": DEFAULT_PROVIDER_LABEL,
-            "harness": "deepseek-harness",
+            "provider": DEFAULT_PROVIDER_LABEL if runner == "dsh" else "external",
+            "harness": "deepseek-harness" if runner == "dsh" else "external-cmd",
             "harness_version": harness_version,
             "sampling": _build_sampling_config(max_tokens),
             "tools_server": f"{mcp_cfg.name} (stdio MCP)" if mcp_cfg is not None else "none",
+            "ablation": ablation_plan.metadata(runner=runner),
         }
         trace_metadata: dict[str, Any] = {
             "experiment_id": experiment_id,
             "task_title": task.title,
             "split": task.split,
-            "input": task.description,
+            "input": effective_task_text,
             "final_response": sanitized_final_response,
             "duration_ms": duration_ms,
             "outcome": outcome,
@@ -3083,7 +3234,13 @@ def run_single_trial(
             "evidence_path": evidence_rel_path,
             "evidence_status": "recorded",
             "usage_summary": usage_summary,
+            "runner": runner,
+            "ablation": ablation_plan.metadata(runner=runner),
         }
+        if cmd_adapter_format is not None:
+            trace_metadata["adapter_format"] = cmd_adapter_format
+            if cmd_adapter_meta:
+                trace_metadata["adapter_meta"] = cmd_adapter_meta
         if stderr_lines and error_msg:
             trace_metadata["stderr_tail"] = redact_text("\n".join(stderr_lines[-10:]))
 
@@ -3166,10 +3323,352 @@ def _parse_csv(raw: str | None) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def _parse_ablate_args(raw_values: list[str] | None, *, suite: Any) -> list[AblationSpec]:
+    if not raw_values:
+        return []
+    components = resolve_ablation_components(suite)
+    specs: list[AblationSpec] = []
+    for entry in raw_values:
+        for part in entry.split(","):
+            token = part.strip()
+            if token:
+                specs.append(parse_ablation_spec(token, components=components))
+    return specs
+
+
+def _copy_full_baseline_artifacts(full_dir: Path, target_dir: Path) -> int:
+    """Copy full baseline run/raw/evidence artifacts into target_dir without re-running the LLM."""
+    copied = 0
+    for subdir in ("runs", "raw", EVIDENCE_DIRNAME):
+        src_sub = full_dir / subdir
+        dst_sub = target_dir / subdir
+        dst_sub.mkdir(parents=True, exist_ok=True)
+        if not src_sub.is_dir():
+            continue
+        for src_file in sorted(src_sub.iterdir()):
+            if src_file.is_file() and not _is_ignored_artifact_name(src_file.name):
+                shutil.copy2(src_file, dst_sub / src_file.name)
+                if subdir == "runs":
+                    copied += 1
+    return copied
+
+
+def run_ablation_experiment(
+    *,
+    output_dir: Path,
+    tasks_file: str | Path | None = None,
+    ablate_raw: list[str],
+    runner: str = "dsh",
+    cmd_template: str | None = None,
+    version_key: str = "candidate",
+    task_ids: list[str] | None = None,
+    trials: int = 1,
+    model: str | None = None,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    enable_dsh_rows: list[str] | None = None,
+    dsh_exe: str | None = None,
+    dsh_entry: str | None = None,
+    dsh_cmd: str | None = None,
+    keep_sandbox: bool = False,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Run full baseline once, execute each leave-one-out ablation, and emit ablation-summary.json."""
+    if runner not in VALID_RUNNERS:
+        raise AblationError(f"Unsupported runner {runner!r}; expected one of {sorted(VALID_RUNNERS)}")
+    if runner == "cmd" and not cmd_template:
+        raise AblationError("--cmd-template is required when --runner cmd")
+    if version_key not in _VALID_VERSIONS:
+        raise AblationError(f"Invalid --version {version_key!r}; expected one of {_VALID_VERSIONS}")
+    if trials < 1:
+        raise AblationError("--trials must be >= 1")
+    if not ablate_raw:
+        raise AblationError("At least one --ablate specification is required")
+
+    suite = _load_task_suite(tasks_file) if tasks_file else _load_task_suite()
+    specs = _parse_ablate_args(ablate_raw, suite=suite)
+    if not specs:
+        raise AblationError("At least one valid --ablate specification is required")
+    selected_ids = task_ids or [t.id for t in suite.TASKS]
+    unknown = [tid for tid in selected_ids if tid not in suite.TASKS_BY_ID]
+    if unknown:
+        raise AblationError(f"Unknown task id(s): {unknown}; valid: {sorted(suite.TASKS_BY_ID)}")
+    tasks = [suite.TASKS_BY_ID[tid] for tid in selected_ids]
+
+    persona_prefix = suite.PROMPT_VERSIONS[version_key]
+    base_agent_version = suite.AGENT_VERSIONS[version_key]
+    full_agent_version = f"{base_agent_version}+full"
+    merged_enable_rows = tuple(dict.fromkeys([*resolve_dsh_enable_rows(suite), *(enable_dsh_rows or [])]))
+    base_mcp = resolve_mcp_config(suite, check_script_exists=(runner == "dsh"))
+    task_texts = {t.id: t.description for t in tasks}
+
+    # Validate ALL ablation specs up front before running a single LLM call.
+    resolved_by_slug: list[tuple[AblationSpec, Any]] = []
+    seen_slugs: set[str] = set()
+    for spec in specs:
+        slug = spec.slug
+        if slug in seen_slugs:
+            idx = 2
+            while f"{slug}-{idx}" in seen_slugs:
+                idx += 1
+            slug = f"{slug}-{idx}"
+            spec = AblationSpec(
+                raw=spec.raw,
+                kind=spec.kind,
+                target=spec.target,
+                value=spec.value,
+                slug=slug,
+                description=spec.description,
+            )
+        seen_slugs.add(slug)
+        plan = resolve_ablation_plan(
+            [spec],
+            runner=runner,
+            persona_prefix=persona_prefix,
+            task_texts=task_texts,
+            base_mcp=base_mcp,
+            base_disabled_rows=_DISABLED_DSH_ROWS,
+            enabled_rows=merged_enable_rows,
+        )
+        resolved_by_slug.append((spec, plan))
+
+    # Also validate full-control marker balance up front.
+    resolve_ablation_plan(
+        [],
+        runner=runner,
+        persona_prefix=persona_prefix,
+        task_texts=task_texts,
+        base_mcp=base_mcp,
+        base_disabled_rows=_DISABLED_DSH_ROWS,
+        enabled_rows=merged_enable_rows,
+    )
+
+    if runner == "dsh":
+        if not os.environ.get("OPENROUTER_API_KEY"):
+            raise RuntimeError("OPENROUTER_API_KEY is not set in the environment")
+        launch = resolve_dsh_launch(dsh_exe=dsh_exe, dsh_entry=dsh_entry, dsh_cmd=dsh_cmd)
+        harness_version = probe_dsh_version(launch)
+        effective_model = model or DEFAULT_MODEL
+        base_prov = _build_provenance(harness_version, effective_model)
+    else:
+        launch = None
+        harness_version = "cmd-v1"
+        effective_model = model or "external-cmd"
+        base_prov = {
+            "kind": "external_cmd",
+            "harness": "external-cmd",
+            "harness_version": harness_version,
+            "model": effective_model,
+            "provider": "external",
+            "environment_kind": "local_controlled_sandbox",
+        }
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    suite_meta = extract_suite_meta(suite)
+    exp_title_base = title or suite_meta["default_title"] or DEFAULT_TITLE
+    created_at = _utc_now()
+
+    # Step 1: Run full baseline once.
+    full_dir = output_dir / "full"
+    _ensure_fresh_output_dir_allowed(full_dir)
+    for sub in ("runs", "raw", EVIDENCE_DIRNAME):
+        (full_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    full_meta = {
+        "schema_version": 1,
+        "id": f"{output_dir.name}__full",
+        "title": f"{exp_title_base} [full baseline]",
+        "created_at": created_at,
+        "updated_at": created_at,
+        "status": "running",
+        "provenance": base_prov,
+        "config": {
+            "trials": trials,
+            "baseline_version": full_agent_version,
+            "candidate_version": full_agent_version,
+            "versions": ["baseline"],
+            "task_ids": [t.id for t in tasks],
+            "timeout_seconds": timeout_seconds,
+            "sampling": _build_sampling_config(max_tokens),
+            "runner": runner,
+            "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
+            "suite_name": suite_meta["suite_name"],
+            "suite_sha256": suite_meta["suite_sha256"],
+            "mcp_server_name": suite_meta["mcp_server_name"],
+            "semantic_value_keys": suite_meta["semantic_value_keys"],
+        },
+        "tasks": [task_meta_dict(t) for t in tasks],
+        "expected_run_count": len(tasks) * trials,
+        "completed_run_count": 0,
+        "pass_count": 0,
+        "infra_error_count": 0,
+    }
+    _write_json_atomic(full_dir / "manifest.json", suite.build_change_manifest(harness_version), redact=True)
+    _write_json_atomic(full_dir / "experiment.meta.json", full_meta, redact=True)
+
+    full_completed = 0
+    full_passed = 0
+    full_infra = 0
+    for task in tasks:
+        for trial_index in range(trials):
+            trace, is_infra = run_single_trial(
+                experiment_id=full_meta["id"],
+                output_dir=full_dir,
+                launch=launch,
+                harness_version=harness_version,
+                task=task,
+                version_key="baseline",
+                agent_version=full_agent_version,
+                persona_prefix=persona_prefix,
+                trial_index=trial_index,
+                model=effective_model,
+                max_tokens=max_tokens,
+                timeout_seconds=timeout_seconds,
+                keep_sandbox=keep_sandbox,
+                suite=suite,
+                runner=runner,
+                cmd_template=cmd_template,
+                ablation_specs=[],
+                enable_dsh_rows=merged_enable_rows,
+            )
+            full_completed += 1
+            if trace.passed:
+                full_passed += 1
+            if is_infra:
+                full_infra += 1
+    full_meta["completed_run_count"] = full_completed
+    full_meta["pass_count"] = full_passed
+    full_meta["infra_error_count"] = full_infra
+    full_meta["status"] = "completed" if full_completed == full_meta["expected_run_count"] else "failed"
+    full_meta["updated_at"] = _utc_now()
+    _write_json_atomic(full_dir / "experiment.meta.json", full_meta, redact=True)
+
+    # Step 2: For each ablation spec, reuse full as baseline and run only ablated candidate trials.
+    ablated_entries: list[dict[str, Any]] = []
+    for spec, plan in resolved_by_slug:
+        exp_dir = output_dir / f"without-{spec.slug}"
+        _ensure_fresh_output_dir_allowed(exp_dir)
+        copied = _copy_full_baseline_artifacts(full_dir, exp_dir)
+        cand_agent_version = f"{base_agent_version}+no-{spec.slug}"
+        kind_to_category = {
+            "section": "prompt",
+            "mcp": "action",
+            "tool": "tool_routing",
+            "env": "environment",
+            "dsh_row": "environment",
+        }
+        manifest = {
+            "baseline_version": full_agent_version,
+            "candidate_version": cand_agent_version,
+            "items": [
+                {
+                    "category": kind_to_category.get(spec.kind, "environment"),
+                    "target": spec.target or spec.kind,
+                    "summary": f"Leave-one-out ablation: remove {spec.raw}",
+                    "before": "enabled",
+                    "after": f"ablated ({plan.enforcement_summary})",
+                }
+            ],
+            "metadata": {
+                "harness_version": harness_version,
+                "runner": runner,
+                "ablation_spec": spec.to_dict(),
+                "enforcement": plan.enforcement_summary,
+            },
+        }
+        _write_json_atomic(exp_dir / "manifest.json", manifest, redact=True)
+
+        exp_meta = {
+            "schema_version": 1,
+            "id": f"{output_dir.name}__without-{spec.slug}",
+            "title": f"{exp_title_base} [without {spec.raw}]",
+            "created_at": _utc_now(),
+            "updated_at": _utc_now(),
+            "status": "running",
+            "provenance": base_prov,
+            "config": {
+                "trials": trials,
+                "baseline_version": full_agent_version,
+                "candidate_version": cand_agent_version,
+                "versions": ["baseline", "candidate"],
+                "task_ids": [t.id for t in tasks],
+                "timeout_seconds": timeout_seconds,
+                "sampling": _build_sampling_config(max_tokens),
+                "runner": runner,
+                "ablation": plan.metadata(runner=runner),
+                "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
+                "suite_name": suite_meta["suite_name"],
+                "suite_sha256": suite_meta["suite_sha256"],
+                "mcp_server_name": suite_meta["mcp_server_name"],
+                "semantic_value_keys": suite_meta["semantic_value_keys"],
+            },
+            "tasks": [task_meta_dict(t) for t in tasks],
+            "expected_run_count": len(tasks) * trials * 2,
+            "completed_run_count": copied,
+            "pass_count": full_passed,
+            "infra_error_count": full_infra,
+        }
+        _write_json_atomic(exp_dir / "experiment.meta.json", exp_meta, redact=True)
+
+        cand_completed = 0
+        cand_passed = 0
+        cand_infra = 0
+        for task in tasks:
+            for trial_index in range(trials):
+                trace, is_infra = run_single_trial(
+                    experiment_id=exp_meta["id"],
+                    output_dir=exp_dir,
+                    launch=launch,
+                    harness_version=harness_version,
+                    task=task,
+                    version_key="candidate",
+                    agent_version=cand_agent_version,
+                    persona_prefix=persona_prefix,
+                    trial_index=trial_index,
+                    model=effective_model,
+                    max_tokens=max_tokens,
+                    timeout_seconds=timeout_seconds,
+                    keep_sandbox=keep_sandbox,
+                    suite=suite,
+                    runner=runner,
+                    cmd_template=cmd_template,
+                    ablation_specs=[spec],
+                    enable_dsh_rows=merged_enable_rows,
+                    allow_missing_section=True,
+                )
+                cand_completed += 1
+                if trace.passed:
+                    cand_passed += 1
+                if is_infra:
+                    cand_infra += 1
+        total_done = copied + cand_completed
+        exp_meta["completed_run_count"] = total_done
+        exp_meta["pass_count"] = full_passed + cand_passed
+        exp_meta["infra_error_count"] = full_infra + cand_infra
+        exp_meta["status"] = "completed" if total_done == exp_meta["expected_run_count"] else "failed"
+        exp_meta["updated_at"] = _utc_now()
+        _write_json_atomic(exp_dir / "experiment.meta.json", exp_meta, redact=True)
+        ablated_entries.append(
+            {
+                "spec": spec.to_dict(),
+                "experiment_dir": str(exp_dir),
+                "enforcement": plan.enforcement_summary,
+            }
+        )
+
+    return build_ablation_summary(
+        output_dir=output_dir,
+        full_dir=full_dir,
+        ablated_entries=ablated_entries,
+        runner=runner,
+        write=True,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m trace_attribution.live_runner",
-        description="Execute controlled live DeepSeek Harness experiments and save redacted normalized Traces.",
+        description="Execute controlled live DeepSeek Harness or external-cmd experiments and save redacted normalized Traces.",
     )
     parser.add_argument("--output-dir", required=True, help="Target experiment directory (e.g. out/live/<id>).")
     parser.add_argument("--experiment-id", help="Experiment ID (defaults to output-dir basename or existing id on --resume).")
@@ -3179,6 +3678,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to a custom task suite Python module (defaults to examples/live_harness/suite.py).",
     )
+    parser.add_argument("--runner", choices=sorted(VALID_RUNNERS), default="dsh", help="Execution backend: dsh (default) or cmd.")
+    parser.add_argument("--cmd-template", default=None, help="Shell-free command template when --runner cmd.")
+    parser.add_argument("--ablate", action="append", default=[], help="Ablation spec (repeatable or CSV): mcp, section:<name>, tool:<name>, env:<K>=<V>, dsh_row:<id>, flag:<name>.")
+    parser.add_argument("--enable-dsh-rows", default=None, help="Comma-separated DSH Cordis row IDs to re-enable (e.g. tool-fs,tool-pwsh).")
     parser.add_argument("--trials", type=int, default=None, help=f"Number of trials per task and version (default: {DEFAULT_TRIALS}; inherits existing on --resume).")
     parser.add_argument("--tasks", default=None, help="Optional comma-separated task IDs subset (inherits existing on --resume).")
     parser.add_argument("--versions", default=None, help="Comma-separated versions: baseline,candidate (default: baseline,candidate; inherits existing on --resume).")
@@ -3225,7 +3728,17 @@ def main(argv: list[str] | None = None) -> int:
         if len(set(requested_versions)) != len(requested_versions):
             raise SystemExit(f"Duplicate version(s) in --versions: {requested_versions}")
 
+    if args.runner == "cmd" and not args.cmd_template:
+        raise SystemExit("--cmd-template is required when --runner cmd")
+    try:
+        ablation_specs = _parse_ablate_args(args.ablate, suite=suite)
+    except (AblationError, TaskSuiteError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+    enable_dsh_rows = _parse_csv(args.enable_dsh_rows)
+
     if args.dry_run_config:
+        if args.runner != "dsh":
+            raise SystemExit("--dry-run-config is only supported with --runner dsh")
         launch = resolve_dsh_launch(dsh_exe=args.dsh_exe, dsh_entry=args.dsh_entry, dsh_cmd=args.dsh_cmd)
         harness_version = probe_dsh_version(launch)
         model = args.model or DEFAULT_MODEL
@@ -3254,7 +3767,7 @@ def main(argv: list[str] | None = None) -> int:
             _ensure_fresh_output_dir_allowed(output_dir)
         except (ExperimentLockError, ExperimentValidationError) as exc:
             raise SystemExit(str(exc)) from exc
-        if not os.environ.get("OPENROUTER_API_KEY"):
+        if args.runner == "dsh" and not os.environ.get("OPENROUTER_API_KEY"):
             raise SystemExit("OPENROUTER_API_KEY is not set in the environment")
     elif not output_dir.exists() or not output_dir.is_dir():
         raise SystemExit(f"Cannot --resume: experiment directory does not exist: {output_dir}")
@@ -3270,8 +3783,12 @@ def main(argv: list[str] | None = None) -> int:
         if not args.resume:
             _ensure_fresh_output_dir_allowed(output_dir, ignore_lock_file=True)
 
-        launch = resolve_dsh_launch(dsh_exe=args.dsh_exe, dsh_entry=args.dsh_entry, dsh_cmd=args.dsh_cmd)
-        harness_version = probe_dsh_version(launch)
+        if args.runner == "dsh":
+            launch: DshLaunchSpec | None = resolve_dsh_launch(dsh_exe=args.dsh_exe, dsh_entry=args.dsh_entry, dsh_cmd=args.dsh_cmd)
+            harness_version = probe_dsh_version(launch)
+        else:
+            launch = None
+            harness_version = "cmd-v1"
 
         if args.resume:
             resumed = _validate_and_load_existing_experiment(
@@ -3465,6 +3982,10 @@ def main(argv: list[str] | None = None) -> int:
                     timeout_seconds=timeout_seconds,
                     keep_sandbox=args.keep_sandbox,
                     suite=suite,
+                    runner=args.runner,
+                    cmd_template=args.cmd_template,
+                    ablation_specs=ablation_specs,
+                    enable_dsh_rows=enable_dsh_rows,
                 )
                 completed += 1
                 if trace.passed:

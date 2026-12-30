@@ -22,6 +22,8 @@ Optional attributes (generic defaults apply when omitted):
 - grader_code_sha256(): callable returning digest string
 - summarize_final_state(state): callable returning compact state dict
 - SEMANTIC_VALUE_KEYS: iterable[str] preserved verbatim during diff normalization
+- DSH_ENABLE_ROWS: iterable[str] of DSH Cordis row IDs to keep enabled instead of disabled
+- ABLATION_COMPONENTS: mapping[str, dict] declaring reusable named ablations (flag/section/mcp/tool/env/dsh_row)
 """
 
 from __future__ import annotations
@@ -36,6 +38,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 _SAFE_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SAFE_ROW_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_VALID_ABLATION_KINDS: frozenset[str] = frozenset({"mcp", "section", "tool", "env", "dsh_row"})
 _REQUIRED_VERSION_KEYS: tuple[str, ...] = ("baseline", "candidate")
 _MCP_DICT_KEYS: frozenset[str] = frozenset(
     {
@@ -264,6 +268,61 @@ def extract_semantic_value_keys(suite: Any) -> tuple[str, ...]:
     return tuple(sorted(keys))
 
 
+def resolve_dsh_enable_rows(suite: Any) -> tuple[str, ...]:
+    """Return validated DSH Cordis row IDs explicitly enabled by suite.DSH_ENABLE_ROWS."""
+    raw = getattr(suite, "DSH_ENABLE_ROWS", None)
+    if raw is None:
+        return ()
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Iterable):
+        raise TaskSuiteError("suite.DSH_ENABLE_ROWS must be an iterable of strings")
+    rows: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not _SAFE_ROW_ID_RE.match(item.strip()):
+            raise TaskSuiteError(f"Invalid row id in suite.DSH_ENABLE_ROWS: {item!r}")
+        row_id = item.strip()
+        if row_id not in seen:
+            seen.add(row_id)
+            rows.append(row_id)
+    return tuple(rows)
+
+
+def resolve_ablation_components(suite: Any) -> dict[str, dict[str, Any]]:
+    """Return validated suite.ABLATION_COMPONENTS mapping for reusable ablation specs."""
+    raw = getattr(suite, "ABLATION_COMPONENTS", None)
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise TaskSuiteError("suite.ABLATION_COMPONENTS must be a mapping")
+    out: dict[str, dict[str, Any]] = {}
+    for name, entry in raw.items():
+        if not isinstance(name, str) or not _SAFE_SERVER_NAME_RE.match(name.strip()):
+            raise TaskSuiteError(f"Invalid ablation component name: {name!r}")
+        if not isinstance(entry, Mapping):
+            raise TaskSuiteError(f"ABLATION_COMPONENTS[{name!r}] must be a mapping")
+        kind = entry.get("kind")
+        if not isinstance(kind, str) or kind not in _VALID_ABLATION_KINDS:
+            raise TaskSuiteError(
+                f"ABLATION_COMPONENTS[{name!r}].kind must be one of {sorted(_VALID_ABLATION_KINDS)}, got {kind!r}"
+            )
+        target = entry.get("target")
+        if kind != "mcp" and (not isinstance(target, str) or not target.strip()):
+            raise TaskSuiteError(f"ABLATION_COMPONENTS[{name!r}].target must be a non-empty string for kind={kind!r}")
+        value = entry.get("value")
+        if value is not None and not isinstance(value, str):
+            raise TaskSuiteError(f"ABLATION_COMPONENTS[{name!r}].value must be a string or None")
+        description = entry.get("description")
+        if description is not None and not isinstance(description, str):
+            raise TaskSuiteError(f"ABLATION_COMPONENTS[{name!r}].description must be a string or None")
+        out[name.strip()] = {
+            "kind": kind,
+            "target": target.strip() if isinstance(target, str) and target.strip() else None,
+            "value": value,
+            "description": description.strip() if isinstance(description, str) and description.strip() else None,
+        }
+    return out
+
+
 def extract_suite_meta(suite: Any) -> dict[str, Any]:
     """Extract portable, path-safe suite metadata for experiment.meta.json."""
     mcp_cfg = resolve_mcp_config(suite, check_script_exists=False)
@@ -307,6 +366,8 @@ def validate_task_suite(suite: Any, *, require_runner: bool = False) -> None:
     resolve_mcp_config(suite, check_script_exists=require_runner)
     resolve_summarize_final_state(suite)
     extract_semantic_value_keys(suite)
+    resolve_dsh_enable_rows(suite)
+    resolve_ablation_components(suite)
 
     if not require_runner:
         return
