@@ -167,6 +167,25 @@ def resolve_experiment_dir(data_dir: str | Path, experiment_id: str) -> Path:
     resolved = candidate.resolve()
     if resolved.parent != base or not _is_contained_in(resolved, base):
         raise ValueError(f"Experiment path escapes data directory: {experiment_id!r}")
+    if resolved.exists():
+        return resolved
+    # Fallback: match experiment.meta.json id when folder name differs (e.g. ablation subdirs).
+    if base.is_dir():
+        for entry in sorted(base.iterdir(), key=lambda p: p.name):
+            if _is_ignored_filename(entry.name) or not entry.is_dir() or not is_safe_identifier(entry.name):
+                continue
+            entry_resolved = entry.resolve()
+            if entry_resolved.parent != base or not _is_contained_in(entry_resolved, base):
+                continue
+            meta_path = entry_resolved / META_FILENAME
+            if not meta_path.is_file():
+                continue
+            try:
+                meta = read_json(meta_path)
+            except (OSError, ValueError):
+                continue
+            if isinstance(meta, dict) and meta.get("id") == experiment_id:
+                return entry_resolved
     return resolved
 
 

@@ -3548,7 +3548,7 @@ def run_ablation_experiment(
 
     full_meta = {
         "schema_version": 1,
-        "id": f"{output_dir.name}__full",
+        "id": full_dir.name,
         "title": f"{exp_title_base} [full baseline]",
         "created_at": created_at,
         "updated_at": created_at,
@@ -3652,7 +3652,7 @@ def run_ablation_experiment(
 
         exp_meta = {
             "schema_version": 1,
-            "id": f"{output_dir.name}__without-{spec.slug}",
+            "id": exp_dir.name,
             "title": f"{exp_title_base} [without {spec.raw}]",
             "created_at": _utc_now(),
             "updated_at": _utc_now(),

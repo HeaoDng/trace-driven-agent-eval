@@ -297,11 +297,25 @@ class RunnerCmdAndAblateIntegrationTests(unittest.TestCase):
             self.assertEqual(by_raw["section:task_hint"]["delta_pass_rate"], 0.0)
             self.assertIsNotNone(by_raw["flag:unit_rules"]["first_behavioral_divergence"])
 
-            # Every without-<slug> directory must assemble cleanly for existing Web UI!
+            # Every without-<slug> directory must assemble cleanly with matching id and resolve by id.
+            from trace_attribution.experiments import resolve_experiment_dir
+
             for row in summary["ablations"]:
-                bundle = assemble_experiment(out_dir / row["experiment_dir"], write=False)
+                exp_path = out_dir / row["experiment_dir"]
+                bundle = assemble_experiment(exp_path, write=False)
                 self.assertEqual(bundle["status"], "completed")
                 self.assertTrue(bundle["metrics"]["complete"])
+                self.assertEqual(bundle["id"], row["experiment_dir"])
+                self.assertEqual(resolve_experiment_dir(out_dir, bundle["id"]), exp_path.resolve())
+
+            # Legacy meta id differing from directory name must still resolve without 404.
+            legacy_dir = out_dir / "legacy-folder"
+            legacy_dir.mkdir()
+            (legacy_dir / "experiment.meta.json").write_text(
+                json.dumps({"schema_version": 1, "id": "parent__legacy-folder"}),
+                encoding="utf-8",
+            )
+            self.assertEqual(resolve_experiment_dir(out_dir, "parent__legacy-folder"), legacy_dir.resolve())
 
             table = format_ablation_table(summary)
             self.assertIn("runner_enforced", table)
