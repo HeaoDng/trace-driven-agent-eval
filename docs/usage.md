@@ -17,6 +17,8 @@ trace-attribution compare --baseline examples/fixtures/refund_baseline_trace.jso
 
 `compare` 的两条 Trace 为必填项。`--manifest` 提供版本改动清单，`--baseline-runs` 与 `--candidate-runs` 提供多任务、多轮判分结果。`--context-window` 控制首次分叉附近保留的事件数量，默认值为 2。`--semantic-keys` 可传入逗号分隔的业务键名（如 `ticket_id,pr_number`），避免这些字段的值在归一化时被当作随机 UUID 或会话标识替换（默认内置通用键为 `idempotency_key`、`task_id`、`case_id`）；`promote` 子命令同样支持 `--semantic-keys`。
 
+`compare` 输出同时包含跳过锚点事件（含 `<system-reminder>` 消息）后的 `first_behavioral_divergence`、循环/突增检测（`spike_alerts`）和轨迹不变量检查（`invariants`）。传入 `--invariants <json>` 可附加自定义规则；传入 `--fail-on-invariants` 后，任一不变量、循环或突增检查失败都会返回退出码 `1`。`assemble` 同样支持 `--invariants` 和 `--fail-on-invariants`。
+
 独立检查运行结果可以使用以下命令。
 
 ```bash
@@ -106,6 +108,40 @@ python -m trace_attribution.live_runner --tasks-file path\to\my_suite.py --outpu
 python -m trace_attribution.live_runner --output-dir out/live/config-check --dry-run-config
 ```
 
+### 外部命令 Runner 与留一法消融
+
+`live_runner` 与 `ablate` 支持 `--runner dsh`（默认）和 `--runner cmd`（外部命令行 Agent，经 `shlex.split` 解析且不使用 `shell=True`）。使用 `--runner cmd` 时，通过 `--cmd-template` 指定命令，可按参数使用 `{prompt_file}`、`{task_file}`、`{workspace}`、`{state_path}`、`{audit_path}`、`{ablate}`、`{task_id}`、`{version}`、`{trial_index}`、`{trace_id}` 占位符，并注入 `TRACE_ATTR_TASK_ID`、`TRACE_ATTR_STATE_PATH`、`TRACE_ATTR_AUDIT_PATH`、`TRACE_ATTR_PROMPT_FILE`、`TRACE_ATTR_TASK_FILE`、`TRACE_ATTR_WORKSPACE_DIR`、`TRACE_ATTR_ABLATE`、`TRACE_ATTR_DISABLE_MCP`、`TRACE_ATTR_MCP_ENABLED`、`TRACE_ATTR_DISABLE_TOOLS` 等环境变量。stdout 会交给 `agent_adapter` 解析；若为普通文本，按 `adapter_format="plain_text"` 脱敏保存，不伪造工具调用事件。
+
+`ablate` 子命令先全量校验所有消融参数与标记，仅运行 1 次 `full` 基线（保存至 `<output-dir>/full`），再将其 `runs/`、`raw/`、`evidence/` 复制作为每个 `<output-dir>/without-<slug>` 目录的 `baseline` 对照侧，仅执行消融后的 `candidate` 轮次，最后写出 `<output-dir>/ablation-summary.json` 并打印对比表（含 Wilson 95% CI、`delta_pass_rate`、`delta_pass_pow_k_rate`、平均事件数/用量、告警数与 `first_behavioral_divergence`）。
+
+支持 5 类消融（可重复传 `--ablate` 或用逗号分隔）：
+
+| 写法 | 含义 | 约束说明 |
+| --- | --- | --- |
+| `mcp` | 禁用 MCP 服务 | DSH 为 `runner_enforced`；`cmd` 下发 `TRACE_ATTR_DISABLE_MCP=1`（`env_signal`） |
+| `section:<name>` | 剥离 `<!-- ablate:<name> -->...<!-- /ablate:<name> -->` 段落 | DSH 与 `cmd` 均为 `runner_enforced`；缺失或标记未闭合直接报错；`full` 运行会去掉注释标记本身 |
+| `tool:<name>` | 禁用单个工具 | 透传 `TRACE_ATTR_DISABLE_TOOLS=<name>`（`env_signal`） |
+| `env:<KEY>[=<VAL>]` / `flag:<name>` | 安全环境变量覆盖或引用套件 `ABLATION_COMPONENTS` | 禁止覆盖 `PATH`、`OPENROUTER_API_KEY`、`PYTHON*`、`TRACE_ATTR_*` 等保留键（`env_signal`） |
+| `dsh_row:<id>` | 禁用 DSH Cordis 配置行（如 `tool-fs`） | 仅支持 `--runner dsh`（`runner_enforced`）；`--runner cmd` 直接报错退出 |
+
+```powershell
+# DSH 消融示例
+python -m trace_attribution.cli ablate `
+  --output-dir out\ablation\dsh-exp `
+  --tasks-file examples\live_harness\suite.py `
+  --ablate mcp --ablate section:unit_rules --ablate dsh_row:tool-fs `
+  --enable-dsh-rows tool-fs --trials 3
+
+# 外部命令行 Agent 消融示例
+python -m trace_attribution.cli ablate `
+  --output-dir out\ablation\cmd-exp `
+  --tasks-file path\to\suite.py `
+  --runner cmd --cmd-template 'python path\to\wrapper.py --prompt "{prompt_file}"' `
+  --ablate section:unit_rules --ablate mcp --ablate env:ENABLE_MEMORY=0 --trials 3
+```
+
+`live_runner` 本身也支持 `--runner`、`--cmd-template`、`--ablate` 和 `--enable-dsh-rows`；`--dry-run-config` 仅适用于 `--runner dsh`。
+
 ### 参数默认值
 
 | 参数 | 默认值 |
@@ -185,15 +221,20 @@ trace-attribution assemble --experiment-dir out/live/my-refund-exp --promote --e
 trace-attribution serve --data-dir out --host 127.0.0.1 --port 8765
 ```
 
-打开 [本地页面](http://127.0.0.1:8765/)。服务仅允许 loopback 地址，提供只读浏览与文件下载。页面会读取指定目录下包含 `experiment.meta.json` 的实验子目录，也会发现包含 `events` 数组的标准化 Trace JSON。
+打开 [本地页面](http://127.0.0.1:8765/)。服务仅允许绑定 loopback 地址；除只读浏览与文件下载外，仅放行同源 loopback POST 用于本地 Codex 导入（`POST /api/traces/import/codex`）与错误分析标注（`POST /api/annotations`、`POST /api/annotations/delete`）。页面会读取指定目录下包含 `experiment.meta.json` 的实验子目录，也会发现包含 `events` 数组的标准化 Trace JSON。
 
-可通过 URL hash 定位到一次运行。
+可通过 URL hash 定位到一次运行或视图：
 
 ```text
 http://127.0.0.1:8765/#exp=my-refund-exp&task=refund-timeout-recovery&trial=0
+http://127.0.0.1:8765/#view=errors
 ```
 
-界面展示配对 Trace、首次分叉、规则归因、逐项断言、最终状态、评分历史与可用的 Langfuse 链接。
+界面包含四个工作区：
+- **实验对比**：展示配对 Trace、首次分叉与 `first_behavioral_divergence`、`Wilson 95% CI` 与小样本提示、`diagnostics_summary`、不变量/突增检查、断言、最终状态、评分历史、Langfuse 链接以及当前试验的 Open Coding 标注表单。
+- **Trace Explorer**：查看独立 Trace JSON，支持点选事件后点击「设为首错事件」并展开折叠的 Open Coding 标注面板。
+- **导入 Codex**：通过 loopback POST 上传并脱敏保存本地 Codex JSON/JSONL 文件。
+- **错误分析（`#view=errors`）**：聚合 `<data-dir>/annotations.jsonl` 中的实验运行与独立 Trace 标注，提供 KPI 汇总、Axial Coding 失败分类分布条、来源/类别/关键词/未修复筛选、状态切换、跳回原实验/Trace、删除及 `GET /api/annotations/export` JSONL 导出。
 
 ### 单条 Trace 页面
 
@@ -222,9 +263,10 @@ trace-attribution upload-langfuse --experiment-dir out/live/my-refund-exp --veri
 
 | 操作 | 退出码 |
 | --- | --- |
-| `compare` 完成比较 | `0` |
+| `compare` 完成比较 | `0`（传入 `--fail-on-invariants` 且检查失败时为 `1`） |
 | `check-regression` 门禁通过 / 失败 | `0` / `1` |
 | `assemble --strict` 门禁通过 / 失败 | `0` / `1` |
+| `ablate` 完成 / 参数或执行失败 | `0` / `1` |
 | `promote` 晋升被阻断或评测集完整性检查失败 | `2` |
 | CLI 参数解析失败 | `2` |
 

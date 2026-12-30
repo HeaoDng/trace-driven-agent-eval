@@ -35,15 +35,17 @@ flowchart LR
 
 | 功能 | 当前实现 |
 | --- | --- |
-| Trace 比较 | 归一化易变字段（可配置 `--semantic-keys` 保留业务 ID），对齐事件，输出新增、删除、修改与首次分叉，检查父子关系 |
+| Trace 比较 | 归一化易变字段（可配置 `--semantic-keys` 保留业务 ID），对齐事件，输出新增、删除、修改、`first_divergence` 与跳过锚点后的 `first_behavioral_divergence`，检查父子关系 |
 | 规则归因 | 将分叉证据与 `ChangeManifest` 匹配，输出类别、匹配分数与证据事件 |
-| 回归门禁 | 汇总多轮通过结果，检查跨任务退化、试验组合完整性与已晋升回归任务 |
+| 过程不变量与统计 | 检查重复循环、步数/用量突增与 `--invariants` 轨迹不变量；多轮指标附带 Wilson 95% CI 与小样本提示（`k < 5`） |
+| 回归门禁 | 汇总多轮通过结果，检查跨任务退化、试验组合完整性、已晋升回归任务及可选 `--fail-on-invariants` 阻断 |
 | 评测集晋升 | 对满足条件的 challenge 样本脱敏，追加写入带 SHA-256 摘要校验的评测集 |
-| 真实实验 | 通过 DeepSeek Harness 调用模型，经通用 `task_suite` 协议挂载可选 MCP 沙箱并保存证据（默认内置退款示例套件） |
+| 真实实验与外部 Runner | 支持 DeepSeek Harness（经通用 `task_suite` 挂载可选 MCP 或 `DSH_ENABLE_ROWS` 内置工具）及无 `shell=True` 的外部命令 `--runner cmd` |
+| 留一法消融 | `ablate` 子命令支持 `mcp`、`section:<name>`、`tool:<name>`、`env:<KEY>[=<VAL>]`/`flag:<name>`、`dsh_row:<id>`；`full` 基线只跑 1 次并复用到各 `without-<slug>` 目录，生成 `ablation-summary.json` |
 | 离线重判 | 基于独立 `evidence/<trace-id>.json` 调用确定性判分器离线重判，保留历史评分与版本信息 |
 | Langfuse | 导入本地 JSON，或将落盘实验上传并回读核对 observations 与 scores |
 | Coding Agent 接入 | `import-agent` 导入 Codex CLI JSON/JSONL 事件流，并复用 Langfuse adapter 导入 Claude Code 等导出 |
-| Web 展示 | 浏览实验、双版本 Trace、断言、最终状态、归因和评分修订记录，下载 JSON / JSONL |
+| Web 展示与错误分析 | 浏览实验、双版本 Trace、过程诊断（CI/不变量/行为分歧）与评分修订记录；支持本地 Codex 导入及追加式 Open Coding / Axial Coding 错误分析标注（`<data-dir>/annotations.jsonl`） |
 
 归因类别包括 `prompt`、`skill`、`action`、`tool_routing`、`context`、`environment`、`infra_noise` 和 `unknown`。Trace 中可见的 memory 与 experience 变化统一归入 `context`，编译成版本化 Skill 的经验归入 `skill`。
 
@@ -126,7 +128,19 @@ python -m trace_attribution.live_runner --output-dir out/live/my-refund-exp --ta
 python -m trace_attribution.live_runner --tasks-file path\to\my_suite.py --output-dir out/live/my-exp --trials 2 --model nvidia/nemotron-3.5-super-vl:free
 ```
 
-`MCP_SERVER` 为可选项，未配置时按无工具纯文本任务运行；`SEMANTIC_VALUE_KEYS` 声明需要在 diff 归一化时保留的业务键名（如 `ticket_id`、`pr_number`），CLI `compare` / `promote` 也支持 `--semantic-keys`。详见 [使用指南](docs/usage.md) 与 [架构与数据约定](docs/architecture.md)。
+`MCP_SERVER` 为可选项，未配置时按无工具纯文本任务运行；`DSH_ENABLE_ROWS` 可放开 DSH 内置工具行（如 `tool-fs`）；`ABLATION_COMPONENTS` 可声明可复用消融项；`SEMANTIC_VALUE_KEYS` 声明需要在 diff 归一化时保留的业务键名（如 `ticket_id`、`pr_number`），CLI `compare` / `promote` 也支持 `--semantic-keys`。
+
+运行留一法消融（支持 DSH 或任意外部 CLI `--runner cmd`）：
+
+```powershell
+# DSH 消融（full 只跑一次，再生成 without-<slug> 目录与 ablation-summary.json）
+python -m trace_attribution.cli ablate --output-dir out\ablation\dsh-exp --tasks-file path\to\my_suite.py --ablate mcp --ablate section:unit_rules --ablate dsh_row:tool-fs --enable-dsh-rows tool-fs --trials 3
+
+# 外部命令行 Agent（无需 MCP，脚本读取 TRACE_ATTR_* 环境变量）
+python -m trace_attribution.cli ablate --output-dir out\ablation\cmd-exp --tasks-file path\to\my_suite.py --runner cmd --cmd-template 'python path\to\wrapper.py --prompt "{prompt_file}"' --ablate section:unit_rules --ablate mcp --ablate env:ENABLE_MEMORY=0 --trials 3
+```
+
+详见 [使用指南](docs/usage.md) 与 [架构与数据约定](docs/architecture.md)。
 
 ### 5. 查看 Web 页面
 
@@ -151,9 +165,9 @@ trace-attribution serve --data-dir out/live --port 8765
 
 ## 指标与结论的边界
 
-- `pass_pow_k` 表示当前收集的 k 次运行全部通过，空集合为失败。它是观测结果，样本量需要随报告一起展示。
+- `pass_pow_k` 表示当前收集的 k 次运行全部通过，空集合为失败。它是观测结果，报告同时附带 Wilson 95% 置信区间（`wilson_ci_95`）并在 `k < 5` 时给出小样本不确定性提示（`sample_size_warning`）。
 - `pass_at_k` 表示给定运行集合中至少一次通过。当前实现直接汇总已有结果。
-- 归因的 `confidence` 表示规则匹配强度。当前输出保留 `causal_status=unverified` 和 `counterfactual_required=true`，因果判断需要补充消融或反事实实验。
+- 归因的 `confidence` 表示规则匹配强度。当前输出保留 `causal_status=unverified` 和 `counterfactual_required=true`；可通过 `ablate` 子命令补充留一法消融实验，外部 `cmd` runner 下依赖环境变量通知的消融项会显式标记为 `enforcement: "env_signal"`（区别于 `runner_enforced`）。
 - 评测集修订通过 `cases` 的 SHA-256 摘要与整数 `parent_revision` 支持检测局部修改。完整历史被重新计算并替换时，需要外部可信锚点提供额外保障。
 - Trace 中的模型输入来自可观测会话历史，记录包含完整性标记。Harness 内部运行时提示词和工具 Schema 的完整网络请求体尚未采集。
 

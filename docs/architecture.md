@@ -28,17 +28,21 @@ flowchart TD
 | `io.py` | JSON / JSONL 读写、BOM 兼容、凭证和常见个人信息脱敏 |
 | `langfuse_adapter.py` | 将本地 Langfuse 导出转换为统一 Trace |
 | `agent_adapter.py` | 将 Codex CLI JSON/JSONL 转换为统一 Trace，并复用 `langfuse_adapter.py` 处理 Langfuse 导出 |
-| `diff_engine.py` | 归一化（支持 `extra_semantic_keys`）、事件对齐、父子关系比较及首次分叉定位 |
+| `diff_engine.py` | 归一化（支持 `extra_semantic_keys`）、事件对齐、父子关系比较、`first_divergence` 与跳过锚点后的 `first_behavioral_divergence` |
+| `invariants.py` | 轨迹不变量检查、重复循环检测及步数/用量突增告警 |
 | `attributor.py` | 类别信号、改动清单匹配、排序及证据输出 |
-| `metrics.py` | 多轮结果汇总、任务比较、回归门禁 |
+| `metrics.py` | 多轮结果汇总、Wilson 95% 置信区间（`wilson_ci_95`）、小样本提示（`sample_size_warning`）、任务比较、回归门禁 |
 | `evalset_manager.py` | 晋升条件、记录摘要、追加式评测集与完整性检查 |
-| `task_suite.py` | 通用任务套件加载、契约校验、`McpServerConfig`、通用终态摘要与元数据提取 |
-| `live_runner.py` | 调用 Harness、隔离沙箱、按套件挂载可选 MCP、采集事件和独立证据 |
+| `task_suite.py` | 通用任务套件加载、契约校验、`McpServerConfig`、`DSH_ENABLE_ROWS`、`ABLATION_COMPONENTS`、通用终态摘要与元数据提取 |
+| `ablation.py` | 5 类留一法消融解析、标记校验与剥离、`runner_enforced` / `env_signal` 分类、`ablation-summary.json` 与终端对比表 |
+| `runner_cmd.py` | 无 `shell=True` 的外部 CLI runner，经 `TRACE_ATTR_*` 环境变量交互并复用 `agent_adapter.py` 解析 stdout |
+| `live_runner.py` | 统一运行 DSH 与外部 `cmd` runner、隔离沙箱、挂载可选 MCP 或内置行、执行 `run_ablation_experiment` 并保存独立证据 |
+| `annotations.py` | 追加式脱敏错误分析标注存储（`<data-dir>/annotations.jsonl`，支持 `experiment_run` 与 `standalone_trace`） |
 | `regrade.py` | 基于独立证据的离线重判、评分历史及修订写入 |
-| `experiments.py` | 实验目录装配、完整性检查与展示数据 |
+| `experiments.py` | 实验目录装配、完整性检查、`diagnostics_summary` 与展示数据 |
 | `langfuse_live.py` | OTLP 映射、scores 同步、回读及提交状态处理 |
-| `web_server.py` / `web/` | loopback 只读 HTTP 服务与前端 |
-| `cli.py` | 命令行入口 |
+| `web_server.py` / `web/` | loopback HTTP 服务（静态浏览、Codex 导入与标注 API）与前端工作台 |
+| `cli.py` | 命令行入口（含 `ablate`） |
 
 ## 数据模型
 
@@ -110,6 +114,8 @@ flowchart TD
 | `grader_code_sha256()` | 自动计算套件文件 LF 归一化 SHA-256 |
 | `summarize_final_state(state)` | 使用 `default_summarize_final_state`，保留 `snapshot_id`、标量顶层字段与 `collection_counts` |
 | `SEMANTIC_VALUE_KEYS` | 空元组；声明后在 `diff_engine` 归一化时保留原值，避免被 UUID/会话正则替换 |
+| `DSH_ENABLE_ROWS` | 空元组；声明后在 DSH 模式下从默认禁用列表中移除对应 Cordis 行（如 `tool-fs`、`tool-pwsh`） |
+| `ABLATION_COMPONENTS` | 空字典；声明可复用的命名消融项（`kind`、`target`、`value`、`description`），供 `--ablate flag:<name>` 调用 |
 
 示例退款套件通过 [examples/live_harness/suite.py](../examples/live_harness/suite.py) 封装 [tasks.py](../examples/live_harness/tasks.py)（保持 `tasks.py` 原始字节不变，避免破坏 2026-12-28 正式实验与冒烟记录上的 `grader_code_sha256`）。`experiment.meta.json` 会记录 `suite_name`、`suite_sha256`、`mcp_server_name` 和 `semantic_value_keys`，供 `assemble` 读取语义键与 `--resume` 校验一致性；缺失这些字段的历史实验仍可兼容读取。
 
@@ -117,7 +123,7 @@ flowchart TD
 
 比较器先处理时间戳、随机标识等易变字段，再结合事件类型、来源与工具名称进行序列对齐，检查内容和父子拓扑。默认保留原值的通用语义键为 `idempotency_key`、`task_id`、`case_id`；业务 ID 可通过套件 `SEMANTIC_VALUE_KEYS` 或 CLI `--semantic-keys` 传入。
 
-`first_divergence` 是归一化与对齐后的首个事件差异。后续事件仍可能包含更直接的业务失败证据，需要结合完整差异、断言和最终状态分析。
+`first_divergence` 是归一化与对齐后的首个事件差异。`first_behavioral_divergence` 在此基础上跳过锚点事件（含仅包裹在 `<system-reminder>...</system-reminder>` 中的 `user.message`），直接定位首个非锚点行为分歧；仍需结合完整差异、断言和最终状态分析。
 
 当前真实实验显式记录了系统 Prompt 配置锚点，因此 Prompt 升级通常会使该锚点成为首次分叉。要判断具体行为如何改变，还需检查后续的工具调用、工具返回与最终回复。
 
@@ -183,5 +189,6 @@ memory / experience 在当前范围内统一作为 `context` 处理，系统评�
 
 - 新业务 Agent 可直接实现独立任务套件模块并通过 `--tasks-file` 接入运行器、重判与 diff 语义键配置，无需修改 `src/trace_attribution/`；外部 Trace 也可复用统一数据结构和适配器。
 - 当前未内置通用配置化断言库（如 YAML 断言模板），任务判分仍由套件中的 Python 函数实现。
-- 当前归因使用规则与声明的改动清单，消融实验调度仍需另行接入。
-- 本地 Web 运行于 loopback 地址，实验数据与云端凭证由 CLI 侧读取和管理。
+- 当前归因使用规则与声明的改动清单；补充因果验证可通过 `ablate` 子命令运行留一法消融（`full` 基线一次运行并复用到各 `without-<slug>` 目录）。外部 `cmd` runner 下依赖环境变量通知的消融项显式标为 `env_signal`，不做强制生效假设。
+- 暂未支持 2^k 全因子组合消融、专用第三方 CLI 硬编码启动器（`agy` / Claude Code / Codex 均通过通用 `cmd` runner 接入），也未新增独立的 Web 消融视图（各 `without-<slug>` 目录直接复用现有实验对比页查看）。
+- 本地 Web 运行于 loopback 地址，除读取与下载外仅允许同源 POST 执行 Codex 导入与 `<data-dir>/annotations.jsonl` 追加式标注；云端凭证由 CLI 侧读取和管理。
