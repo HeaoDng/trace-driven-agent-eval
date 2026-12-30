@@ -140,6 +140,10 @@ python -m trace_attribution.cli ablate --output-dir out\ablation\dsh-exp --tasks
 python -m trace_attribution.cli ablate --output-dir out\ablation\cmd-exp --tasks-file path\to\my_suite.py --runner cmd --cmd-template 'python path\to\wrapper.py --prompt "{prompt_file}"' --ablate section:unit_rules --ablate mcp --ablate env:ENABLE_MEMORY=0 --trials 3
 ```
 
+接入其他外部 CLI Agent 时是否需要写 `wrapper.py`：
+- **免 wrapper**：仅通过 `import-agent` 导入已有的 Codex / Langfuse 导出；或使用 `--runner cmd` 且该 CLI 直接接收文本输入、输出 Codex/Langfuse JSONL（或按纯文本判分），且只做 `section:<name>` 段落消融。
+- **需要薄 wrapper（约 30–60 行）**：只要满足其一即可——① 需要把 `TRACE_ATTR_ABLATE` / 自定义环境变量映射到该 CLI 的私有开关（如 `agy` 的 `--effort`、`--disable-slash-commands`）；② stdout 是私有事件流格式（如 `agy` 的 `init` / `step_update` / `result`，不在当前 `agent_adapter.py` 内置源中），需先转换为 Codex JSONL；③ 需要把终态或工具审计写入 `TRACE_ATTR_STATE_PATH` / `TRACE_ATTR_AUDIT_PATH` 供确定性判分器读取。
+
 详见 [使用指南](docs/usage.md) 与 [架构与数据约定](docs/architecture.md)。
 
 ### 5. 查看 Web 页面

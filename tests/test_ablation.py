@@ -307,6 +307,10 @@ class RunnerCmdAndAblateIntegrationTests(unittest.TestCase):
                 self.assertTrue(bundle["metrics"]["complete"])
                 self.assertEqual(bundle["id"], row["experiment_dir"])
                 self.assertEqual(resolve_experiment_dir(out_dir, bundle["id"]), exp_path.resolve())
+                # Ensure JSONL stdout actually parsed via agent_adapter rather than falling back to plain_text.
+                for tr in bundle["runs"]:
+                    self.assertNotEqual(tr["metadata"].get("adapter_format"), "plain_text", tr["metadata"].get("adapter_meta"))
+                    self.assertTrue(any(ev["type"] == "tool.call" for ev in tr["events"]))
 
             # Legacy meta id differing from directory name must still resolve without 404.
             legacy_dir = out_dir / "legacy-folder"

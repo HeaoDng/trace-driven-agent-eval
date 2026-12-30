@@ -252,7 +252,6 @@ def parse_cmd_stdout(
                 task_id=task_id,
                 agent_version=agent_version,
                 trial_index=trial_index,
-                trace_id=trace_id,
             )
             adapter_meta = (
                 dict(loaded.metadata.get("adapter"))
