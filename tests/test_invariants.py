@@ -205,28 +205,91 @@ class TestTrajectoryInvariants(unittest.TestCase):
         self.assertTrue(by_name["must_call_before:get_policy->archive_ticket"]["passed"])
         self.assertFalse(by_name["max_tool_calls"]["passed"])
 
-    def test_repeat_tool_loop_ignores_uuids_unless_semantic_key(self) -> None:
+    def test_repeat_tool_loop_preserves_distinct_uuids(self) -> None:
         u1 = "11111111-1111-4111-8111-111111111111"
         u2 = "22222222-2222-4222-8222-222222222222"
         u3 = "33333333-3333-4333-8333-333333333333"
-        trace = _trace(
-            "t-loop",
+        distinct_trace = _trace(
+            "t-distinct",
             [
                 Event(0, "c1", None, "tool.call", "tool", {"tool": "get_ticket", "arguments": {"ticket_id": u1}}, timestamp="t1"),
                 Event(1, "c2", None, "tool.call", "tool", {"tool": "get_ticket", "arguments": {"ticket_id": u2}}, timestamp="t2"),
                 Event(2, "c3", None, "tool.call", "tool", {"tool": "get_ticket", "arguments": {"ticket_id": u3}}, timestamp="t3"),
             ],
         )
-        # Default: UUIDs normalize to <UUID> -> loop detected.
-        loop_checks = check_trace_invariants(trace)
+        # Distinct UUID entity IDs are NOT a repeat loop even without extra_semantic_keys.
+        self.assertTrue(check_trace_invariants(distinct_trace)[0]["passed"])
+
+        # Identical UUID arguments across 3 consecutive calls ARE a repeat loop.
+        same_trace = _trace(
+            "t-same",
+            [
+                Event(0, "c1", None, "tool.call", "tool", {"tool": "get_ticket", "arguments": {"ticket_id": u1}}, timestamp="t1"),
+                Event(1, "c2", None, "tool.call", "tool", {"tool": "get_ticket", "arguments": {"ticket_id": u1}}, timestamp="t2"),
+                Event(2, "c3", None, "tool.call", "tool", {"tool": "get_ticket", "arguments": {"ticket_id": u1}}, timestamp="t3"),
+            ],
+        )
+        loop_checks = check_trace_invariants(same_trace)
         self.assertEqual(loop_checks[0]["name"], "repeat_tool_loop")
         self.assertFalse(loop_checks[0]["passed"])
         self.assertEqual(loop_checks[0]["event_ids"], ["c1", "c2", "c3"])
         self.assertEqual(loop_checks[0]["severity"], "warning")
 
-        # With semantic key ticket_id: distinct ticket IDs are NOT a loop.
-        no_loop = check_trace_invariants(trace, extra_semantic_keys=("ticket_id",))
-        self.assertTrue(no_loop[0]["passed"])
+    def test_replace_hunk_preserves_earliest_divergence_index(self) -> None:
+        base = _trace(
+            "b-hunk",
+            [
+                Event(0, "b0", None, "tool.call", "tool", {"tool": "read_order"}),
+                Event(1, "b1", None, "agent.message", "prompt", {"text": "old"}),
+            ],
+            version="v1",
+        )
+        cand = _trace(
+            "c-hunk",
+            [
+                Event(0, "c0", None, "assistant.message", "prompt", {"text": "new"}),
+            ],
+            version="v2",
+        )
+        diff = diff_traces(base, cand)
+        self.assertIsNotNone(diff.first_divergence)
+        assert diff.first_divergence is not None
+        self.assertEqual(diff.first_divergence.event_diff.kind, "removed")
+        self.assertEqual(diff.first_divergence.event_diff.baseline_index, 0)
+
+    def test_reminder_wrappers_do_not_swallow_real_user_text_between_them(self) -> None:
+        base = _trace(
+            "b-rem",
+            [Event(0, "u0", None, "user.message", "prompt", {"text": "<system-reminder>a</system-reminder>\nreal action A\n<system-reminder>b</system-reminder>"})],
+            version="v1",
+        )
+        cand = _trace(
+            "c-rem",
+            [Event(0, "u0", None, "user.message", "prompt", {"text": "<system-reminder>a</system-reminder>\nreal action B\n<system-reminder>b</system-reminder>"})],
+            version="v2",
+        )
+        diff = diff_traces(base, cand)
+        self.assertIsNotNone(diff.first_divergence)
+        self.assertIsNotNone(diff.first_behavioral_divergence)
+
+    def test_short_tool_name_handles_underscores_in_mcp_server_name(self) -> None:
+        from trace_attribution.invariants import short_tool_name
+
+        self.assertEqual(short_tool_name("mcp__refund_ops__get_ticket"), "get_ticket")
+        self.assertEqual(short_tool_name("mcp__refund__get_order"), "get_order")
+        trace = _trace(
+            "t-mcp-us",
+            [Event(0, "e1", None, "tool.call", "tool", {"tool": "mcp__refund_ops__get_ticket"})],
+        )
+        checks = {
+            c["name"]: c
+            for c in check_trace_invariants(
+                trace,
+                rules={"must_call": ["get_ticket"], "must_not_call": ["get_ticket"]},
+            )
+        }
+        self.assertTrue(checks["must_call:get_ticket"]["passed"])
+        self.assertFalse(checks["must_not_call:get_ticket"]["passed"])
 
     def test_step_and_token_spikes_and_missing_usage_handling(self) -> None:
         base_small = _trace(

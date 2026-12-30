@@ -9,13 +9,16 @@ and secret/PII redaction before persistence. Supports both experiment runs
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
+import time
 import uuid
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .io import redact_text, redact_value
 
@@ -148,6 +151,49 @@ def _replay_latest(revisions: list[dict[str, Any]]) -> tuple[dict[str, dict[str,
     return latest_by_key, max_rev
 
 
+@contextmanager
+def _locked_annotations_file(path: Path) -> Iterator[None]:
+    """Acquire both an in-process thread lock and a cross-process OS advisory lock."""
+    thread_lock = _file_lock(path)
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with thread_lock:
+        with lock_path.open("a+b") as lock_handle:
+            lock_handle.seek(0, os.SEEK_END)
+            if lock_handle.tell() == 0:
+                lock_handle.write(b"\0")
+                lock_handle.flush()
+            if os.name == "nt":
+                import msvcrt
+
+                deadline = time.monotonic() + 30.0
+                while True:
+                    lock_handle.seek(0)
+                    try:
+                        msvcrt.locking(lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"Timed out acquiring lock for {path}")
+                        time.sleep(0.01)
+                try:
+                    yield
+                finally:
+                    lock_handle.seek(0)
+                    try:
+                        msvcrt.locking(lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            else:
+                import fcntl
+
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+
 def list_active_annotations(
     data_dir: str | Path,
     *,
@@ -158,7 +204,7 @@ def list_active_annotations(
 ) -> list[dict[str, Any]]:
     """Return latest active annotations filtered by optional criteria."""
     path = _annotations_path(data_dir)
-    with _file_lock(path):
+    with _locked_annotations_file(path):
         revisions = _read_raw_revisions(path)
     latest_by_key, _ = _replay_latest(revisions)
     items = list(latest_by_key.values())
@@ -279,7 +325,7 @@ def upsert_annotation(data_dir: str | Path, payload: dict[str, Any]) -> tuple[di
 
     path = _annotations_path(data_dir)
     now_iso = _utc_now()
-    with _file_lock(path):
+    with _locked_annotations_file(path):
         revisions = _read_raw_revisions(path)
         latest_by_key, max_rev = _replay_latest(revisions)
         existing = latest_by_key.get(target_key)
@@ -331,7 +377,7 @@ def delete_annotation(
         raise ValueError("Provide target_key or annotation_id to delete an annotation")
     path = _annotations_path(data_dir)
     now_iso = _utc_now()
-    with _file_lock(path):
+    with _locked_annotations_file(path):
         revisions = _read_raw_revisions(path)
         latest_by_key, max_rev = _replay_latest(revisions)
         matched: dict[str, Any] | None = None
@@ -361,7 +407,7 @@ def export_annotations_jsonl(data_dir: str | Path, *, active_only: bool = True) 
     if active_only:
         records = list_active_annotations(data_dir)
     else:
-        with _file_lock(path):
+        with _locked_annotations_file(path):
             records = _read_raw_revisions(path)
     if not records:
         return ""

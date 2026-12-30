@@ -504,6 +504,17 @@ def _aggregate_side_metrics(bundle: dict[str, Any], side: str) -> dict[str, Any]
     }
 
 
+def _bundle_infra_error_count(bundle: dict[str, Any]) -> int:
+    count = 0
+    for tr in bundle.get("runs") or []:
+        if not isinstance(tr, dict):
+            continue
+        meta = tr.get("metadata") if isinstance(tr.get("metadata"), dict) else {}
+        if meta.get("is_infra_error") or meta.get("outcome") in ("timeout", "error"):
+            count += 1
+    return count
+
+
 def build_ablation_summary(
     *,
     output_dir: str | Path,
@@ -516,6 +527,9 @@ def build_ablation_summary(
     from .metrics import wilson_ci_95
 
     full_bundle = assemble_experiment(full_dir, write=False)
+    full_infra_errors = _bundle_infra_error_count(full_bundle)
+    total_infra_errors = full_infra_errors
+    has_failure = (full_bundle.get("status") != "completed") or (full_infra_errors > 0)
     rows: list[dict[str, Any]] = []
     baseline_summary: dict[str, Any] | None = None
 
@@ -524,6 +538,11 @@ def build_ablation_summary(
         spec_dict = dict(entry["spec"])
         enforcement = str(entry.get("enforcement") or "env_signal")
         bundle = assemble_experiment(exp_dir, write=False)
+        row_infra_errors = _bundle_infra_error_count(bundle)
+        row_status = str(bundle.get("status") or "failed")
+        total_infra_errors += row_infra_errors
+        if row_status != "completed" or row_infra_errors > 0:
+            has_failure = True
         base_m = _aggregate_side_metrics(bundle, "baseline")
         cand_m = _aggregate_side_metrics(bundle, "candidate")
         if baseline_summary is None:
@@ -535,6 +554,8 @@ def build_ablation_summary(
                 "spec": spec_dict,
                 "experiment_id": bundle.get("id"),
                 "experiment_dir": exp_dir.name,
+                "status": row_status,
+                "infra_error_count": row_infra_errors,
                 "enforcement": enforcement,
                 "baseline": base_m,
                 "ablated": cand_m,
@@ -565,6 +586,8 @@ def build_ablation_summary(
     summary: dict[str, Any] = {
         "schema_version": 1,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "status": "failed" if has_failure else "completed",
+        "infra_error_count": total_infra_errors,
         "runner": runner,
         "full_experiment_dir": Path(full_dir).name,
         "full_experiment_id": full_bundle.get("id"),

@@ -267,6 +267,37 @@ class AnnotationsStoreTests(unittest.TestCase):
             revs = sorted(item["revision"] for item in active)
             self.assertEqual(revs, list(range(1, 9)))
 
+    def test_multiprocess_same_target_upserts_serialize_revisions(self) -> None:
+        import subprocess
+
+        worker_code = (
+            "import sys; "
+            f"sys.path.insert(0, {str(_SRC_DIR)!r}); "
+            "from trace_attribution.annotations import upsert_annotation; "
+            "data_dir, idx = sys.argv[1], sys.argv[2]; "
+            "upsert_annotation(data_dir, {"
+            "'target_kind': 'standalone_trace', "
+            "'trace_path': 'imports/shared.json', "
+            "'category': 'tool_args', "
+            "'open_code': f'proc note {idx}'})"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            procs = [
+                subprocess.Popen([sys.executable, "-c", worker_code, tmp, str(i)])
+                for i in range(8)
+            ]
+            for proc in procs:
+                self.assertEqual(proc.wait(timeout=20), 0)
+
+            raw_lines = [
+                json.loads(line)
+                for line in (Path(tmp) / ANNOTATIONS_FILENAME).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(raw_lines), 8)
+            self.assertEqual([r["revision"] for r in raw_lines], list(range(1, 9)))
+            self.assertEqual(len({r["annotation_id"] for r in raw_lines}), 1)
+
 
 class AnnotationsHTTPTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -1374,7 +1374,16 @@
     if (!taskObj) taskObj = state.tasksIndex[0];
     state.selectedTaskId = taskObj.task_id;
 
-    const wantTrial = pref.trial !== undefined ? pref.trial : state.selectedTrialIndex;
+    let wantTrial = pref.trial !== undefined ? pref.trial : state.selectedTrialIndex;
+    if (pref.trial === undefined && pref.traceId && state.bundle && Array.isArray(state.bundle.runs)) {
+      for (let i = 0; i < state.bundle.runs.length; i++) {
+        const run = state.bundle.runs[i];
+        if (run && run.trace_id === pref.traceId && typeof run.trial_index === "number") {
+          wantTrial = run.trial_index;
+          break;
+        }
+      }
+    }
     let trialObj = null;
     for (let i = 0; i < taskObj.trials.length; i++) {
       if (taskObj.trials[i].trial_index === wantTrial) {
@@ -1709,6 +1718,7 @@
       ensureValidSelection({
         task: options.preferredTask,
         trial: options.preferredTrial,
+        traceId: options.preferredTraceId,
         ev: options.preferredEv,
       });
       syncHash();
@@ -3074,6 +3084,7 @@
                 state.view = "compare";
                 loadExperimentBundle(a.experiment_id, {
                   preferredTask: a.task_id || undefined,
+                  preferredTraceId: a.trace_id || undefined,
                   preferredEv: a.first_bad_event_id || undefined,
                 });
               } else if (a.trace_path) {

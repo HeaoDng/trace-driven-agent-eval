@@ -2285,6 +2285,9 @@ def _validate_and_load_existing_experiment(
     requested_model: str | None,
     requested_max_tokens: int | None,
     requested_timeout_seconds: int | None,
+    requested_runner: str = "dsh",
+    requested_ablation_raw: list[str] | None = None,
+    requested_enable_dsh_rows: list[str] | None = None,
 ) -> dict[str, Any]:
     """Validate existing experiment files and compatibility before any model request."""
     if not output_dir.exists() or not output_dir.is_dir():
@@ -2328,20 +2331,37 @@ def _validate_and_load_existing_experiment(
             f"Invalid {meta_path}.status={status!r}; expected one of {sorted(_VALID_EXPERIMENT_STATUSES)}"
         )
 
+    config_pre = meta.get("config")
+    if not isinstance(config_pre, dict):
+        raise ExperimentValidationError(f"{meta_path}.config must be a JSON object")
+    existing_runner = str(config_pre.get("runner") or "dsh")
+    if existing_runner not in VALID_RUNNERS:
+        raise ExperimentValidationError(
+            f"Unsupported existing config.runner={existing_runner!r}; expected one of {sorted(VALID_RUNNERS)}"
+        )
+    if requested_runner != existing_runner:
+        raise ExperimentValidationError(
+            f"Incompatible --runner={requested_runner!r}; existing experiment uses {existing_runner!r}"
+        )
+    if existing_runner == "cmd":
+        expected_kind, expected_harness, expected_provider = "external_cmd", "external-cmd", "external"
+    else:
+        expected_kind, expected_harness, expected_provider = "live_model", "deepseek-harness", DEFAULT_PROVIDER_LABEL
+
     provenance = meta.get("provenance")
     if not isinstance(provenance, dict):
         raise ExperimentValidationError(f"{meta_path}.provenance must be a JSON object")
-    if provenance.get("kind") != "live_model":
+    if provenance.get("kind") != expected_kind:
         raise ExperimentValidationError(
-            f"Incompatible provenance.kind={provenance.get('kind')!r}; expected 'live_model'"
+            f"Incompatible provenance.kind={provenance.get('kind')!r}; expected {expected_kind!r}"
         )
-    if provenance.get("harness") != "deepseek-harness":
+    if provenance.get("harness") != expected_harness:
         raise ExperimentValidationError(
-            f"Incompatible provenance.harness={provenance.get('harness')!r}; expected 'deepseek-harness'"
+            f"Incompatible provenance.harness={provenance.get('harness')!r}; expected {expected_harness!r}"
         )
-    if provenance.get("provider") != DEFAULT_PROVIDER_LABEL:
+    if provenance.get("provider") != expected_provider:
         raise ExperimentValidationError(
-            f"Incompatible provenance.provider={provenance.get('provider')!r}; expected {DEFAULT_PROVIDER_LABEL!r}"
+            f"Incompatible provenance.provider={provenance.get('provider')!r}; expected {expected_provider!r}"
         )
     existing_model = provenance.get("model")
     if not isinstance(existing_model, str) or not existing_model.strip():
@@ -2488,7 +2508,7 @@ def _validate_and_load_existing_experiment(
         raise ExperimentValidationError(
             "Incompatible manifest.json items/prompts: existing manifest differs from current task suite"
         )
-    if "harness" in existing_manifest.metadata and existing_manifest.metadata["harness"] != "deepseek-harness":
+    if "harness" in existing_manifest.metadata and existing_manifest.metadata["harness"] != expected_harness:
         raise ExperimentValidationError(
             f"Incompatible manifest.metadata.harness={existing_manifest.metadata['harness']!r}"
         )
@@ -2501,10 +2521,58 @@ def _validate_and_load_existing_experiment(
             f"{existing_manifest.metadata['harness_version']!r}; current is {harness_version!r}"
         )
 
+    raw_existing_abl = config.get("ablation_specs")
+    if raw_existing_abl is not None:
+        if not isinstance(raw_existing_abl, list) or not all(isinstance(x, str) for x in raw_existing_abl):
+            raise ExperimentValidationError(f"{meta_path}.config.ablation_specs must be a list of strings")
+        existing_ablation_raw = list(raw_existing_abl)
+        if requested_ablation_raw is not None and requested_ablation_raw != existing_ablation_raw:
+            raise ExperimentValidationError(
+                f"Incompatible --ablate={requested_ablation_raw!r}; existing experiment uses {existing_ablation_raw!r}"
+            )
+    else:
+        existing_ablation_raw = list(requested_ablation_raw) if requested_ablation_raw is not None else []
+
+    raw_existing_rows = config.get("enable_dsh_rows")
+    if raw_existing_rows is not None:
+        if not isinstance(raw_existing_rows, list) or not all(isinstance(x, str) for x in raw_existing_rows):
+            raise ExperimentValidationError(f"{meta_path}.config.enable_dsh_rows must be a list of strings")
+        existing_enable_rows = list(raw_existing_rows)
+        if requested_enable_dsh_rows is not None and requested_enable_dsh_rows != existing_enable_rows:
+            raise ExperimentValidationError(
+                f"Incompatible --enable-dsh-rows={requested_enable_dsh_rows!r}; existing experiment uses {existing_enable_rows!r}"
+            )
+    else:
+        existing_enable_rows = list(requested_enable_dsh_rows) if requested_enable_dsh_rows is not None else []
+
     # Precompute current digests and validate optional provenance fields on config (new runs).
     tasks = [suite.TASKS_BY_ID[tid] for tid in existing_task_ids]
     prompt_digests = {v: _canonical_sha256(suite.PROMPT_VERSIONS[v]) for v in existing_versions}
     task_input_digests = {t.id: _canonical_sha256(t.description) for t in tasks}
+    effective_prompts: dict[str, str] = {}
+    effective_prompt_digests: dict[str, str] = {}
+    effective_task_input_digests: dict[tuple[str, str], str] = {}
+    existing_ablation_specs = (
+        _parse_ablate_args(existing_ablation_raw, suite=suite)
+        if existing_ablation_raw
+        else []
+    )
+    base_mcp_for_val = resolve_mcp_config(suite, check_script_exists=False)
+    for v in existing_versions:
+        plan_v = resolve_ablation_plan(
+            existing_ablation_specs,
+            runner=existing_runner,
+            persona_prefix=suite.PROMPT_VERSIONS[v],
+            task_texts={t.id: t.description for t in tasks},
+            base_mcp=base_mcp_for_val,
+            base_disabled_rows=_DISABLED_DSH_ROWS,
+            enabled_rows=tuple(dict.fromkeys([*resolve_dsh_enable_rows(suite), *existing_enable_rows])),
+            allow_missing_section=True,
+        )
+        effective_prompts[v] = plan_v.persona_prefix
+        effective_prompt_digests[v] = _canonical_sha256(plan_v.persona_prefix)
+        for tid, t_text in plan_v.task_texts.items():
+            effective_task_input_digests[(v, tid)] = _canonical_sha256(t_text)
     expected_snapshots = {t.id: _sanitized_snapshot(t.load_snapshot()) for t in tasks}
     snapshot_digests = {tid: _canonical_sha256(snap) for tid, snap in expected_snapshots.items()}
     grader_by_task = {t.id: _task_grader_provenance(suite, t) for t in tasks}
@@ -2652,13 +2720,13 @@ def _validate_and_load_existing_experiment(
             raise ExperimentValidationError(
                 f"Run {entry.name} environment_config.model={env_cfg.get('model')!r} != {existing_model!r}"
             )
-        if env_cfg.get("provider") != DEFAULT_PROVIDER_LABEL:
+        if env_cfg.get("provider") != expected_provider:
             raise ExperimentValidationError(
-                f"Run {entry.name} environment_config.provider={env_cfg.get('provider')!r} != {DEFAULT_PROVIDER_LABEL!r}"
+                f"Run {entry.name} environment_config.provider={env_cfg.get('provider')!r} != {expected_provider!r}"
             )
-        if env_cfg.get("harness") != "deepseek-harness":
+        if env_cfg.get("harness") != expected_harness:
             raise ExperimentValidationError(
-                f"Run {entry.name} environment_config.harness={env_cfg.get('harness')!r} != 'deepseek-harness'"
+                f"Run {entry.name} environment_config.harness={env_cfg.get('harness')!r} != {expected_harness!r}"
             )
         if env_cfg.get("harness_version") != harness_version:
             raise ExperimentValidationError(
@@ -2691,28 +2759,29 @@ def _validate_and_load_existing_experiment(
                 )
             for p_key, p_expected in (
                 ("model", existing_model),
-                ("provider", DEFAULT_PROVIDER_LABEL),
-                ("harness", "deepseek-harness"),
+                ("provider", expected_provider),
+                ("harness", expected_harness),
                 ("harness_version", harness_version),
-                ("prompt_digest", prompt_digests[version_key]),
-                ("task_input_digest", task_input_digests[trace.task_id]),
-                ("snapshot_digest", snapshot_digests[trace.task_id]),
+                ("prompt_digest", effective_prompt_digests[version_key]),
+                ("task_input_digest", effective_task_input_digests[(version_key, trace.task_id)]),
                 ("grader_version", grader_by_task[trace.task_id]["grader_version"]),
                 ("grader_id", grader_by_task[trace.task_id]["grader_id"]),
                 ("grader_code_sha256", grader_by_task[trace.task_id]["grader_code_sha256"]),
+                ("snapshot_digest", snapshot_digests[trace.task_id]),
             ):
                 if p_key in trace_prov and trace_prov[p_key] != p_expected:
                     raise ExperimentValidationError(
                         f"Run {entry.name} provenance.{p_key}={trace_prov[p_key]!r} != {p_expected!r}"
                     )
 
-        prompt_events = [ev for ev in trace.events if ev.type == "prompt.system"]
-        if not prompt_events:
-            raise ExperimentValidationError(f"Run {entry.name} is missing prompt.system event")
-        if prompt_events[0].payload.get("persona_prefix") != suite.PROMPT_VERSIONS[version_key]:
-            raise ExperimentValidationError(
-                f"Run {entry.name} prompt.system persona_prefix differs from current {version_key!r} prompt"
-            )
+        if existing_runner == "dsh":
+            prompt_events = [ev for ev in trace.events if ev.type == "prompt.system"]
+            if not prompt_events:
+                raise ExperimentValidationError(f"Run {entry.name} is missing prompt.system event")
+            if prompt_events[0].payload.get("persona_prefix") != effective_prompts[version_key]:
+                raise ExperimentValidationError(
+                    f"Run {entry.name} prompt.system persona_prefix differs from current {version_key!r} prompt"
+                )
 
         if "raw_path" in trace_meta and trace_meta["raw_path"] is not None:
             raw_path = _resolve_safe_artifact_path(
@@ -2750,8 +2819,8 @@ def _validate_and_load_existing_experiment(
                 trace=trace,
                 version_key=version_key,
                 expected_snapshot_digest=snapshot_digests[trace.task_id],
-                expected_prompt_digest=prompt_digests[version_key],
-                expected_task_input_digest=task_input_digests[trace.task_id],
+                expected_prompt_digest=effective_prompt_digests[version_key],
+                expected_task_input_digest=effective_task_input_digests[(version_key, trace.task_id)],
                 expected_grader=grader_by_task[trace.task_id],
                 experiment_id=meta_id,
                 active_task=suite.TASKS_BY_ID[trace.task_id],
@@ -2858,6 +2927,9 @@ def _validate_and_load_existing_experiment(
         "orphan_raw_count": orphan_raw_count,
         "orphan_evidence_count": orphan_evidence_count,
         "expected_run_count": len(tasks) * len(existing_versions) * target_trials,
+        "runner": existing_runner,
+        "ablation_raw": existing_ablation_raw,
+        "enable_dsh_rows": existing_enable_rows,
     }
 
 
@@ -3803,7 +3875,12 @@ def main(argv: list[str] | None = None) -> int:
                 requested_model=args.model,
                 requested_max_tokens=args.max_tokens,
                 requested_timeout_seconds=args.timeout_seconds,
+                requested_runner=args.runner,
+                requested_ablation_raw=[s.raw for s in ablation_specs] if args.ablate else None,
+                requested_enable_dsh_rows=enable_dsh_rows if args.enable_dsh_rows is not None else None,
             )
+            ablation_specs = _parse_ablate_args(resumed["ablation_raw"], suite=suite) if resumed["ablation_raw"] else []
+            enable_dsh_rows = list(resumed["enable_dsh_rows"])
             meta = dict(resumed["meta"])
             meta_config = dict(meta["config"])
             experiment_id = resumed["experiment_id"]
@@ -3828,7 +3905,7 @@ def main(argv: list[str] | None = None) -> int:
                 if (task.id, version_key, trial_index) not in completed_slots
             ]
 
-            if missing_slots and not os.environ.get("OPENROUTER_API_KEY"):
+            if missing_slots and args.runner == "dsh" and not os.environ.get("OPENROUTER_API_KEY"):
                 raise SystemExit("OPENROUTER_API_KEY is not set in the environment")
 
             desired_status = (
@@ -3895,7 +3972,7 @@ def main(argv: list[str] | None = None) -> int:
             selected_task_ids = requested_task_ids or [t.id for t in suite.TASKS]
             tasks = [suite.TASKS_BY_ID[tid] for tid in selected_task_ids]
             versions = requested_versions or list(_VALID_VERSIONS)
-            model = args.model or DEFAULT_MODEL
+            model = args.model or (DEFAULT_MODEL if args.runner == "dsh" else "external-cmd")
             max_tokens = args.max_tokens or DEFAULT_MAX_TOKENS
             timeout_seconds = args.timeout_seconds or DEFAULT_TIMEOUT_SECONDS
             target_trials = args.trials if args.trials is not None else DEFAULT_TRIALS
@@ -3916,6 +3993,18 @@ def main(argv: list[str] | None = None) -> int:
             snapshot_digests = {t.id: _canonical_sha256(_sanitized_snapshot(t.load_snapshot())) for t in tasks}
             grader_ids = {t.id: _task_grader_provenance(suite, t)["grader_id"] for t in tasks}
             expected_run_count = len(tasks) * len(versions) * target_trials
+            meta_prov = (
+                _build_provenance(harness_version, model)
+                if args.runner == "dsh"
+                else {
+                    "kind": "external_cmd",
+                    "harness": "external-cmd",
+                    "harness_version": harness_version,
+                    "model": model,
+                    "provider": "external",
+                    "environment_kind": "local_controlled_sandbox",
+                }
+            )
             meta = {
                 "schema_version": 1,
                 "id": experiment_id,
@@ -3923,7 +4012,7 @@ def main(argv: list[str] | None = None) -> int:
                 "created_at": created_at,
                 "updated_at": created_at,
                 "status": "running",
-                "provenance": _build_provenance(harness_version, model),
+                "provenance": meta_prov,
                 "config": {
                     "trials": target_trials,
                     "baseline_version": suite.BASELINE_VERSION,
@@ -3932,6 +4021,9 @@ def main(argv: list[str] | None = None) -> int:
                     "task_ids": [t.id for t in tasks],
                     "timeout_seconds": timeout_seconds,
                     "sampling": _build_sampling_config(max_tokens),
+                    "runner": args.runner,
+                    "ablation_specs": [s.raw for s in ablation_specs],
+                    "enable_dsh_rows": list(enable_dsh_rows),
                     "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
                     "grader_version": str(getattr(suite, "GRADER_VERSION", "unknown")),
                     "grader_code_sha256": _suite_grader_code_sha256(suite),

@@ -414,7 +414,7 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
     else:
         print(format_ablation_table(summary))
         print(f"\nsummary: {Path(args.output_dir) / 'ablation-summary.json'}")
-    return 0
+    return 0 if summary.get("status", "completed") == "completed" else 1
 
 
 def _cmd_demo(args: argparse.Namespace) -> int:

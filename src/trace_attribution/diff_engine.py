@@ -355,7 +355,10 @@ DEFAULT_ANCHOR_EVENT_TYPES: frozenset[str] = frozenset(
 )
 
 
-_SYSTEM_REMINDER_ONLY_RE = re.compile(r"^\s*<system-reminder>[\s\S]*</system-reminder>\s*$", re.IGNORECASE)
+_SYSTEM_REMINDER_ONLY_RE = re.compile(
+    r"^\s*(?:<system-reminder>(?:(?!</system-reminder>)[\s\S])*</system-reminder>\s*)+$",
+    re.IGNORECASE,
+)
 
 
 def _is_anchor_event_diff(event_diff: EventDiff, anchor_event_types: frozenset[str]) -> bool:
@@ -572,11 +575,12 @@ def diff_traces(
                 )
         elif tag == "replace":
             _, _, _, _, _, pairs, leftover_base, leftover_cand = hunk
+            hunk_diffs: list[EventDiff] = []
             for bi, match_ci in pairs:
                 parents_match = _parents_aligned(
                     base_parent_refs[bi], cand_parent_refs[match_ci], base_to_cand
                 )
-                _record(
+                hunk_diffs.append(
                     EventDiff(
                         kind="changed",
                         baseline_index=bi,
@@ -595,7 +599,7 @@ def diff_traces(
                     )
                 )
             for bi in leftover_base:
-                _record(
+                hunk_diffs.append(
                     EventDiff(
                         kind="removed",
                         baseline_index=bi,
@@ -607,7 +611,7 @@ def diff_traces(
                     )
                 )
             for ci in leftover_cand:
-                _record(
+                hunk_diffs.append(
                     EventDiff(
                         kind="added",
                         baseline_index=i1,
@@ -618,6 +622,16 @@ def diff_traces(
                         candidate_event_id=cand_events[ci].event_id,
                     )
                 )
+            _kind_order = {"removed": 0, "changed": 1, "added": 2}
+            hunk_diffs.sort(
+                key=lambda d: (
+                    d.baseline_index if d.baseline_index is not None else 10**9,
+                    d.candidate_index if d.candidate_index is not None else 10**9,
+                    _kind_order.get(d.kind, 3),
+                )
+            )
+            for diff_item in hunk_diffs:
+                _record(diff_item)
 
     env_diffs = diff_mappings(
         normalize_value(

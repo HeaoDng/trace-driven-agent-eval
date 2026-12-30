@@ -12,7 +12,7 @@ from .diff_engine import DEFAULT_VOLATILE_KEYS, _resolve_tool_names, normalize_v
 from .io import read_json
 from .schema import Trace
 
-_MCP_TOOL_PREFIX_RE = re.compile(r"^mcp__[^_]+__(.+)$")
+_MCP_TOOL_PREFIX_RE = re.compile(r"^mcp__(.+?)__(.+)$")
 _KNOWN_RULE_KEYS: frozenset[str] = frozenset(
     {
         "must_call",
@@ -28,7 +28,7 @@ _KNOWN_RULE_KEYS: frozenset[str] = frozenset(
 def short_tool_name(tool_name: str) -> str:
     """Strip an ``mcp__<server>__`` prefix when present for framework-agnostic matching."""
     match = _MCP_TOOL_PREFIX_RE.match(tool_name)
-    return match.group(1) if match else tool_name
+    return match.group(2) if match else tool_name
 
 
 def _tool_matches(observed: str, expected: str) -> bool:
@@ -164,7 +164,7 @@ def _call_args_signature(payload: dict[str, Any], *, volatile_keys: frozenset[st
     normalized = normalize_value(
         raw_args,
         volatile_keys=volatile_keys,
-        normalize_uuids=True,
+        normalize_uuids=False,
         extra_semantic_keys=extra_semantic_keys,
     )
     return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

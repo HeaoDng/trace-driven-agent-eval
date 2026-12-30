@@ -359,6 +359,116 @@ class RunnerCmdAndAblateIntegrationTests(unittest.TestCase):
             self.assertIn("boom", err2)
             self.assertEqual(out2, [])
 
+    def test_cmd_runner_resume_and_ablation_spec_persistence(self) -> None:
+        from trace_attribution.live_runner import main as runner_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            suite_path = root / "demo_suite.py"
+            counter_path = root / "call_count.txt"
+            fake_agent = root / "fake_agent.py"
+            _write_ablation_test_suite(suite_path, counter_path, fake_agent)
+
+            exp_dir = root / "cmd_exp"
+            cmd_template = f'"{sys.executable}" "{fake_agent}"'
+            rc1 = runner_main(
+                [
+                    "--output-dir",
+                    str(exp_dir),
+                    "--tasks-file",
+                    str(suite_path),
+                    "--tasks",
+                    "t1",
+                    "--versions",
+                    "baseline,candidate",
+                    "--trials",
+                    "1",
+                    "--runner",
+                    "cmd",
+                    "--cmd-template",
+                    cmd_template,
+                    "--ablate",
+                    "flag:unit_rules",
+                ]
+            )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(int(counter_path.read_text(encoding="utf-8")), 2)
+
+            # Remove one completed candidate run and resume without passing --ablate.
+            cand_runs = list((exp_dir / "runs").glob("*__candidate__*.json"))
+            self.assertEqual(len(cand_runs), 1)
+            cand_runs[0].unlink()
+
+            rc2 = runner_main(
+                [
+                    "--output-dir",
+                    str(exp_dir),
+                    "--tasks-file",
+                    str(suite_path),
+                    "--runner",
+                    "cmd",
+                    "--cmd-template",
+                    cmd_template,
+                    "--resume",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(int(counter_path.read_text(encoding="utf-8")), 3)
+            re_run = json.loads(list((exp_dir / "runs").glob("*__candidate__*.json"))[0].read_text(encoding="utf-8"))
+            self.assertEqual(re_run["metadata"]["ablation"]["specs"], ["flag:unit_rules"])
+
+            # Mismatched --ablate on --resume must fail fast.
+            with self.assertRaises(SystemExit):
+                runner_main(
+                    [
+                        "--output-dir",
+                        str(exp_dir),
+                        "--tasks-file",
+                        str(suite_path),
+                        "--runner",
+                        "cmd",
+                        "--cmd-template",
+                        cmd_template,
+                        "--ablate",
+                        "mcp",
+                        "--resume",
+                    ]
+                )
+
+    def test_cli_ablate_returns_exit_1_on_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            suite_path = root / "demo_suite.py"
+            counter_path = root / "call_count.txt"
+            slow_agent = root / "slow_agent.py"
+            _write_ablation_test_suite(suite_path, counter_path, slow_agent)
+            slow_agent.write_text("import time\ntime.sleep(3)\n", encoding="utf-8")
+
+            out_dir = root / "timeout_out"
+            rc = cli_main(
+                [
+                    "ablate",
+                    "--output-dir",
+                    str(out_dir),
+                    "--tasks-file",
+                    str(suite_path),
+                    "--tasks",
+                    "t1",
+                    "--runner",
+                    "cmd",
+                    "--cmd-template",
+                    f'"{sys.executable}" "{slow_agent}"',
+                    "--ablate",
+                    "mcp",
+                    "--timeout-seconds",
+                    "1",
+                ]
+            )
+            self.assertEqual(rc, 1)
+            summary = json.loads((out_dir / "ablation-summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "failed")
+            self.assertGreater(summary["infra_error_count"], 0)
+
     def test_suite_optional_hooks_loaded(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
